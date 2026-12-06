@@ -29,15 +29,6 @@ class OversizedPageMathTest {
 
     // @spec VIEW-BIG-001
     @Test
-    fun isOversized_onlyForMeaningfullyDegradedPages() {
-        assertTrue(OversizedPageMath.isOversized(longW, longH, 1.76f, maxDim, maxBytes))
-        assertFalse(OversizedPageMath.isOversized(595f, 842f, 1.76f, maxDim, maxBytes))
-        // Thumbnail-scale render of the long page fits the caps — no region path.
-        assertFalse(OversizedPageMath.isOversized(longW, longH, 0.2f, maxDim, maxBytes))
-    }
-
-    // @spec VIEW-BIG-001
-    @Test
     fun regionForViewport_addsMarginsAndClampsToPage() {
         val visible = PageRegion(0f, 1000f, 612f, 2000f)
         val r = OversizedPageMath.regionForViewport(longW, longH, visible, 1.76f, maxBytes)

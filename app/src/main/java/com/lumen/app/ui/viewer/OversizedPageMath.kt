@@ -18,18 +18,15 @@ data class PageRegion(
 }
 
 /**
- * Pure math behind sharp rendering of oversized pages. A whole-page bitmap is
- * capped by dimension and byte budgets; for extreme-aspect pages (GoodNotes-
- * style exports: one page, tens of thousands of points tall) that cap forces
- * the render scale far below reading resolution — the page is legible only as
- * a blur. Such pages get an additional sharp render of just the visible
- * region, which these functions detect, size, and validate.
+ * Pure math behind the viewer's page images: how large a whole-page image may be,
+ * and which part of a page a sharp tile should cover. [PageLayers] decides when
+ * each is needed.
  */
 // @spec VIEW-BIG-001
 object OversizedPageMath {
 
-    /** How far the cap must degrade the wanted scale before the region path
-     *  engages — normal pages must never take it. */
+    /** How far short of the wanted scale a whole-page image must fall before the
+     *  page gets a sharp tile — at fit-to-width a normal page never does. */
     const val OVERSIZE_FACTOR = 1.3f
 
     /** Fraction of the visible region added as margin on each side, so small
@@ -48,13 +45,6 @@ object OversizedPageMath {
         val maxByBytes = sqrt(maxBytes.toDouble() / (4.0 * pageWPt * pageHPt)).toFloat()
         if (s > maxByBytes) s = maxByBytes
         return s
-    }
-
-    /** True when the whole-page caps cost the page meaningful sharpness at the
-     *  wanted scale — the trigger for region rendering. */
-    fun isOversized(pageWPt: Float, pageHPt: Float, desired: Float, maxDimPx: Float, maxBytes: Int): Boolean {
-        if (pageWPt <= 0f || pageHPt <= 0f || desired <= 0f) return false
-        return desired > cappedScale(pageWPt, pageHPt, desired, maxDimPx, maxBytes) * OVERSIZE_FACTOR
     }
 
     /**

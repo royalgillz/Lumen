@@ -13,6 +13,7 @@ import com.artifex.mupdf.fitz.Rect
 import com.artifex.mupdf.fitz.android.AndroidDrawDevice
 import com.lumen.app.data.pdf.MuPdfGate
 import com.lumen.app.data.pdf.PfdSeekableStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -21,6 +22,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 
 /**
  * Long-lived MuPDF session for the viewer.
@@ -63,17 +65,32 @@ class MuPdfPageRenderer private constructor(
 
     suspend fun pageSize(index: Int): SizeF? {
         if (index !in 0 until pageCount) return null
-        pageBoundsCache[index]?.let { return it }
-        return withDocLock {
-            val page = runCatching { doc.loadPage(index) }.getOrNull() ?: return@withDocLock null
-            try {
-                val b: Rect = page.bounds
-                val size = SizeF(b.x1 - b.x0, b.y1 - b.y0)
-                pageBoundsCache[index] = size
-                size
-            } finally {
-                page.destroy()
+        return pageBoundsCache[index] ?: withDocLock { readPageSize(index) }
+    }
+
+    /**
+     * Every page's size, read under one hold of the document lock. Nothing can be
+     * drawn until these are known, so they must not queue behind search page by
+     * page. A page that cannot be read counts as A4.
+     */
+    suspend fun allPageSizes(): List<SizeF> {
+        withDocLock {
+            for (i in 0 until pageCount) {
+                if (closed) break
+                readPageSize(i)
             }
+        }
+        return pageBoundsCache.map { it ?: SizeF(595f, 842f) }
+    }
+
+    private fun readPageSize(index: Int): SizeF? {
+        pageBoundsCache[index]?.let { return it }
+        val page = runCatching { doc.loadPage(index) }.getOrNull() ?: return null
+        return try {
+            val b: Rect = page.bounds
+            SizeF(b.x1 - b.x0, b.y1 - b.y0).also { pageBoundsCache[index] = it }
+        } finally {
+            page.destroy()
         }
     }
 
@@ -84,23 +101,35 @@ class MuPdfPageRenderer private constructor(
     suspend fun renderPage(index: Int, scale: Float): Bitmap? {
         if (index !in 0 until pageCount) return null
         if (scale <= 0f) return null
-        // Gate the native render so only one rasterisation runs app-wide at a time.
-        return MuPdfGate.withRenderPermit {
-          withDocLock {
-            val page = runCatching { doc.loadPage(index) }.getOrNull() ?: return@withDocLock null
+        return renderBitmap {
+            val page = runCatching { doc.loadPage(index) }.getOrNull() ?: return@renderBitmap null
             try {
-                val matrix = Matrix(scale, scale)
                 // AndroidDrawDevice rasterises natively into a white-cleared opaque
                 // ARGB_8888 bitmap — stride, premultiplied alpha, and colorspace
                 // conversion all happen inside fitz, so soft-masked content can
                 // never bleed the canvas colour through.
-                runCatching { AndroidDrawDevice.drawPage(page, matrix) }.getOrNull()
+                AndroidDrawDevice.drawPage(page, Matrix(scale, scale))
             } catch (_: Throwable) {
                 null
             } finally {
                 page.destroy()
             }
-          }
+        }
+    }
+
+    /**
+     * Run a native render behind the app-wide permit and the document lock. A
+     * render cannot be interrupted, so one cancelled meanwhile still produces a
+     * bitmap nobody will receive; recycle it here rather than leave up to 32 MB
+     * of native memory waiting for the garbage collector.
+     */
+    private suspend fun renderBitmap(render: () -> Bitmap?): Bitmap? {
+        var rendered: Bitmap? = null
+        try {
+            return MuPdfGate.withRenderPermit { withDocLock { render().also { rendered = it } } }
+        } catch (e: CancellationException) {
+            rendered?.recycle()
+            throw e
         }
     }
 
@@ -123,35 +152,33 @@ class MuPdfPageRenderer private constructor(
     ): Bitmap? {
         if (index !in 0 until pageCount) return null
         if (scale <= 0f || right <= left || bottom <= top) return null
-        val w = ((right - left) * scale).toInt()
-        val h = ((bottom - top) * scale).toInt()
+        val w = ((right - left) * scale).roundToInt()
+        val h = ((bottom - top) * scale).roundToInt()
         if (w < 1 || h < 1) return null
-        return MuPdfGate.withRenderPermit {
-            withDocLock {
-                val page = runCatching { doc.loadPage(index) }.getOrNull() ?: return@withDocLock null
+        return renderBitmap {
+            val page = runCatching { doc.loadPage(index) }.getOrNull() ?: return@renderBitmap null
+            try {
+                val b: Rect = page.bounds
+                // Page pt → device px with the page origin at (0,0), matching
+                // the page-local space every caller uses.
+                val ctm = Matrix(scale, 0f, 0f, scale, -b.x0 * scale, -b.y0 * scale)
+                val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                bitmap.eraseColor(android.graphics.Color.WHITE)
+                val dev = AndroidDrawDevice(bitmap, (left * scale).roundToInt(), (top * scale).roundToInt())
                 try {
-                    val b: Rect = page.bounds
-                    // Page pt → device px with the page origin at (0,0), matching
-                    // the page-local space every caller uses.
-                    val ctm = Matrix(scale, 0f, 0f, scale, -b.x0 * scale, -b.y0 * scale)
-                    val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                    bitmap.eraseColor(android.graphics.Color.WHITE)
-                    val dev = AndroidDrawDevice(bitmap, (left * scale).toInt(), (top * scale).toInt())
-                    try {
-                        page.run(dev, ctm, null)
-                        dev.close()
-                        bitmap
-                    } catch (_: Throwable) {
-                        bitmap.recycle()
-                        null
-                    } finally {
-                        runCatching { dev.destroy() }
-                    }
+                    page.run(dev, ctm, null)
+                    dev.close()
+                    bitmap
                 } catch (_: Throwable) {
+                    bitmap.recycle()
                     null
                 } finally {
-                    runCatching { page.destroy() }
+                    runCatching { dev.destroy() }
                 }
+            } catch (_: Throwable) {
+                null
+            } finally {
+                runCatching { page.destroy() }
             }
         }
     }

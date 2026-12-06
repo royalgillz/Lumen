@@ -26,7 +26,6 @@ import android.view.View
 import android.view.accessibility.AccessibilityManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.OverScroller
-import androidx.collection.LruCache
 import androidx.core.view.ViewCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,7 +37,6 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sqrt
 
 /**
  * Custom Android View that draws an entire PDF onto a single Canvas through a
@@ -104,48 +102,22 @@ class PdfDocumentView @JvmOverloads constructor(
         quarterMb.coerceIn(CACHE_FLOOR_MB, CACHE_CEIL_MB) * 1024 * 1024
     }
 
-    /**
-     * Per-bitmap ceiling, derived from the cache budget so a single rendered page is
-     * always smaller than the cache. Otherwise, on a small-heap device whose budget
-     * floors at 24 MB, a 32 MB page bitmap would be evicted the instant it is
-     * inserted — the render→evict→repeat thrash this cap exists to prevent. Capped
-     * at 32 MB (≈ 8 MP ARGB_8888) on larger devices where the budget is generous.
-     */
-    private val maxBitmapBytes: Int =
-        (cacheMaxBytes * 0.6f).toInt().coerceAtMost(32 * 1024 * 1024)
-
-    /** Per-(page, scaleBucket) bitmap cache. Sized in bytes. */
-    private val bitmapCache: LruCache<CacheKey, Bitmap> =
-        object : LruCache<CacheKey, Bitmap>(cacheMaxBytes) {
-            override fun sizeOf(key: CacheKey, value: Bitmap): Int = value.byteCount
-            override fun entryRemoved(
-                evicted: Boolean,
-                key: CacheKey,
-                oldValue: Bitmap,
-                newValue: Bitmap?,
-            ) {
-                if (oldValue !== newValue) {
-                    oldValue.recycle()
-                }
-            }
-        }
-    private val inFlightRenders = HashMap<CacheKey, Job>()
-
-    /**
-     * Sharp-region overlay for oversized pages (extreme-aspect exports whose
-     * whole-page bitmap the caps blur — see [OversizedPageMath]). One slot, not
-     * the LRU: region bitmaps are viewport-bounded and keyed by a moving region
-     * rect, so LRU keys would churn every pan; a single current entry (plus the
-     * soft whole-page bitmap beneath it as pan fallback) is the whole need.
-     * When several oversized pages are visible at once, the slot serves the
-     * first in draw order — the others stay at underlay sharpness until
-     * scrolled to. All slot mutation happens on the main thread.
-     */
-    private data class RegionSpec(val pageIndex: Int, val scale: Float, val region: PageRegion)
-    private var regionBitmap: Bitmap? = null
-    private var regionSpec: RegionSpec? = null
-    private var regionJob: Job? = null
-    private var regionJobSpec: RegionSpec? = null
+    /** Every image on screen: whole-page bases plus sharp on-screen tiles. */
+    private val layers = PageLayers<Bitmap>(
+        cacheMaxBytes,
+        bytesOf = { it.byteCount },
+        release = { it.recycle() },
+    )
+    /** Pages whose base is on screen or prefetched; eviction never touches them. */
+    private var layerWindow: IntRange = IntRange.EMPTY
+    private val baseRenders = HashMap<Int, Job>()
+    /** Failed attempts per page; each retry halves the resolution, then gives up
+     *  until the page is scrolled away and back. */
+    private val baseFailures = HashMap<Int, Int>()
+    /** One sharp render at a time, never cancelled by panning: a cancelled native
+     *  render still runs to the end, so restarting per frame would never finish one. */
+    private var tileJob: Job? = null
+    private val tileFailures = HashMap<Int, Float>()
 
     /** Per-page link lists, prefetched for visible pages so tap hit-testing is
      *  synchronous. Probing on tap had to wait on the document mutex behind any
@@ -299,12 +271,14 @@ class PdfDocumentView @JvmOverloads constructor(
     }
 
     fun setRenderer(renderer: MuPdfPageRenderer?, initialPage: Int) {
+        // The host wires the same document from both the view factory and a state
+        // effect; starting over would blank the pages and drop the highlights.
+        if (renderer != null && renderer === this.renderer) return
         // Drop everything tied to the previous document.
         cancelAllRenders()
-        clearRegionState()
         pageSizesJob?.cancel()
         pageSizesJob = null
-        bitmapCache.evictAll()
+        layers.clear()
         flingJob?.let { removeCallbacks(it) }
         flingJob = null
         emitScrollActivity()
@@ -533,33 +507,36 @@ class PdfDocumentView @JvmOverloads constructor(
         scrollbarAnimator?.cancel()
         animator?.cancel()
         scope.cancel()
-        clearRegionState()
-        bitmapCache.evictAll()
+        layers.clear()
     }
 
     /**
-     * Release the standing bitmap cache under real memory pressure, turning the
-     * cache from an always-on allocation into one that collapses when the system
-     * asks — more responsive than a static budget guess. Moderate pressure halves
-     * it; critical pressure clears it.
+     * Give memory back in the order the reader would miss it least: off-screen
+     * pages, then (once hidden) sharp tiles, then everything. What is being looked
+     * at is never dropped — re-rendering it would flash and need the memory again.
      */
+    // @spec VIEW-RENDER-006
     private val memoryCallbacks = object : ComponentCallbacks2 {
         override fun onTrimMemory(level: Int) {
             when {
-                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
-                    clearRegionState()
-                    bitmapCache.evictAll()
-                    invalidate()
+                level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> layers.clear()
+                level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
+                    layers.trimTo(layerWindow)
+                    layers.clearTiles()
                 }
-                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
-                    bitmapCache.trimToSize(bitmapCache.maxSize() / 2)
-                }
+                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> layers.trimTo(layerWindow)
             }
+            invalidate()
         }
 
         @Deprecated("Required by ComponentCallbacks")
         override fun onConfigurationChanged(newConfig: android.content.res.Configuration) { /* no-op */ }
-        override fun onLowMemory() { bitmapCache.evictAll() }
+
+        @Deprecated("Required by ComponentCallbacks")
+        override fun onLowMemory() {
+            layers.trimTo(layerWindow)
+            invalidate()
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -577,6 +554,12 @@ class PdfDocumentView @JvmOverloads constructor(
         if (event.action == MotionEvent.ACTION_DOWN) {
             scroller.forceFinished(true)
             animator?.cancel()
+            // A short document's pages may never leave the window, so a touch also
+            // earns failed renders another try.
+            // @spec VIEW-RENDER-007
+            baseFailures.clear()
+            tileFailures.clear()
+            invalidate()
         }
         if (event.actionMasked == MotionEvent.ACTION_UP ||
             event.actionMasked == MotionEvent.ACTION_CANCEL
@@ -646,151 +629,57 @@ class PdfDocumentView @JvmOverloads constructor(
         canvas.drawColor(bgPaint.color)
 
         val zoom = currentZoom()
-        val scaleBucket = scaleBucketFor(zoom)
         val visible = visiblePageRange()
         // Preload a small neighbourhood for smooth scroll.
         val firstPrefetch = max(0, visible.first - 1)
         val lastPrefetch = min(pageCount - 1, visible.last + 1)
 
-        // With a single global render permit, a superseded render (wrong zoom bucket
-        // or scrolled far off-screen) would otherwise hold up the renders the user is
-        // actually waiting on. Cancel them so they release / never acquire the permit.
-        cancelStaleRenders(firstPrefetch, lastPrefetch, scaleBucket)
+        layerWindow = firstPrefetch..lastPrefetch
+        cancelOffscreenRenders()
 
-        for (i in firstPrefetch..lastPrefetch) {
-            val pageSize = pageSizes[i]
-            val docRect = docRectForPage(i, pageSize)
+        val shown = visible.map { i ->
+            val size = pageSizes[i]
+            VisiblePage(i, size.width, size.height, visibleRegion(docRectForPage(i, size), size))
+        }
+        layers.retainTiles(shown, fitScale, zoom)
+
+        for (i in visible) {
+            val docRect = docRectForPage(i, pageSizes[i])
             tmpRect.set(docRect)
             matrix.mapRect(tmpRect)
-            if (i in visible) {
-                // Page background (white) — also fills until bitmap loads.
-                canvas.drawRect(tmpRect, pagePaint)
-                val key = CacheKey(i, scaleBucket)
-                val bitmap = bitmapCache.get(key)
-                if (bitmap != null && !bitmap.isRecycled) {
-                    canvas.drawBitmap(bitmap, null, tmpRect, bitmapPaint)
-                } else {
-                    // Try a fallback bitmap at any bucket so the user sees something
-                    // while the correct-scale render lands.
-                    drawAnyAvailableBitmap(canvas, i, tmpRect)
-                    schedulePageRender(i, scaleBucket, zoom)
-                }
-                // Oversized pages: overlay a sharp render of the visible region
-                // on top of the (capped, soft) whole-page bitmap.
-                // @spec VIEW-BIG-001
-                maybeDrawSharpRegion(canvas, i, docRect, scaleBucket)
-                drawHighlightsForPage(canvas, i, docRect)
-                if (i == selectionPage) drawSelection(canvas, docRect)
-                prefetchLinks(i)
-            } else {
-                // Prefetch only a cheap base (bucket 0) bitmap for off-screen
-                // neighbours. Prefetching at the current high zoom bucket would push
-                // the working set past the cache, evicting the visible page's bitmap
-                // and causing render→evict→repeat flicker.
-                val key = CacheKey(i, 0)
-                if (bitmapCache.get(key) == null) {
-                    schedulePageRender(i, 0, 1f)
-                }
+            canvas.drawRect(tmpRect, pagePaint)
+            layers.base(i)?.let { canvas.drawBitmap(it, null, tmpRect, bitmapPaint) }
+            // Drawn even while out of date: its region says where it belongs, so
+            // a stale tile is softer or partial, never misplaced.
+            layers.tile(i)?.let { tile ->
+                tmpRect.set(tile.region.left, tile.region.top, tile.region.right, tile.region.bottom)
+                tmpRect.offset(docRect.left, docRect.top)
+                matrix.mapRect(tmpRect)
+                canvas.drawBitmap(tile.image, null, tmpRect, bitmapPaint)
             }
+            drawHighlightsForPage(canvas, i, docRect)
+            if (i == selectionPage) drawSelection(canvas, docRect)
+            prefetchLinks(i)
         }
+        // Visible pages queue for the renderer ahead of their off-screen neighbours.
+        for (i in visible) scheduleBaseRender(i)
+        for (i in layerWindow) scheduleBaseRender(i)
+        scheduleTileRender(shown, zoom)
         drawScrollbar(canvas)
     }
 
-    /**
-     * Draw (and keep fresh) the sharp-region overlay for an oversized page.
-     * The slot's bitmap keeps drawing while stale — its dst rect derives from
-     * its own region, so a stale scale is only softer, never misplaced — and a
-     * replacement render is scheduled whenever the spec (page, quantised
-     * scale, coverage of the visible rect) has moved on.
-     */
-    // @spec VIEW-BIG-001
-    private fun maybeDrawSharpRegion(canvas: Canvas, pageIndex: Int, docRect: RectF, scaleBucket: Int) {
-        val sz = pageSizes.getOrNull(pageIndex) ?: return
-        val desired = fitScale * scaleBucketToZoom(scaleBucket)
-        if (!OversizedPageMath.isOversized(sz.width, sz.height, desired, MAX_DIM, maxBitmapBytes)) return
-
-        // Visible part of this page in page-local pt.
+    /** The on-screen part of a page, in page-local points. */
+    private fun visibleRegion(docRect: RectF, size: SizeF): PageRegion {
         matrix.getValues(matrixValues)
         val s = matrixValues[Matrix.MSCALE_X]
-        if (s <= 0f) return
-        val tx = matrixValues[Matrix.MTRANS_X]
-        val ty = matrixValues[Matrix.MTRANS_Y]
-        val visible = PageRegion(
-            left = (-tx / s - docRect.left).coerceIn(0f, sz.width),
-            top = (-ty / s - docRect.top).coerceIn(0f, sz.height),
-            right = ((-tx + width) / s - docRect.left).coerceIn(0f, sz.width),
-            bottom = ((-ty + height) / s - docRect.top).coerceIn(0f, sz.height),
+        val left = -matrixValues[Matrix.MTRANS_X] / s - docRect.left
+        val top = -matrixValues[Matrix.MTRANS_Y] / s - docRect.top
+        return PageRegion(
+            left = left.coerceIn(0f, size.width),
+            top = top.coerceIn(0f, size.height),
+            right = (left + width / s).coerceIn(0f, size.width),
+            bottom = (top + height / s).coerceIn(0f, size.height),
         )
-        if (visible.isEmpty) return
-
-        val drawn = regionSpec
-        val bmp = regionBitmap
-        var upToDate = false
-        if (drawn != null && drawn.pageIndex == pageIndex && bmp != null && !bmp.isRecycled &&
-            OversizedPageMath.covers(drawn.region, visible)
-        ) {
-            tmpRect.set(
-                docRect.left + drawn.region.left,
-                docRect.top + drawn.region.top,
-                docRect.left + drawn.region.right,
-                docRect.top + drawn.region.bottom,
-            )
-            matrix.mapRect(tmpRect)
-            canvas.drawBitmap(bmp, null, tmpRect, bitmapPaint)
-            upToDate = drawn.scale == desired
-        }
-        if (!upToDate) scheduleRegionRender(pageIndex, desired, visible)
-    }
-
-    private fun scheduleRegionRender(pageIndex: Int, scale: Float, visible: PageRegion) {
-        val r = renderer ?: return
-        val sz = pageSizes.getOrNull(pageIndex) ?: return
-        val inFlight = regionJobSpec
-        if (regionJob?.isActive == true && inFlight != null &&
-            inFlight.pageIndex == pageIndex && inFlight.scale == scale &&
-            OversizedPageMath.covers(inFlight.region, visible)
-        ) {
-            return
-        }
-        regionJob?.cancel()
-        val region = OversizedPageMath.regionForViewport(sz.width, sz.height, visible, scale, maxBitmapBytes)
-        if (region.isEmpty) return
-        val spec = RegionSpec(pageIndex, scale, region)
-        regionJobSpec = spec
-        regionJob = scope.launch(Dispatchers.Main.immediate) {
-            val bitmap = r.renderRegion(
-                spec.pageIndex, spec.scale,
-                spec.region.left, spec.region.top, spec.region.right, spec.region.bottom,
-            ) ?: return@launch
-            if (this@PdfDocumentView.renderer !== r) {
-                bitmap.recycle()
-                return@launch
-            }
-            regionBitmap?.recycle()
-            regionBitmap = bitmap
-            regionSpec = spec
-            invalidate()
-        }
-    }
-
-    /** Drop the sharp-region slot (document swap, teardown, memory pressure). */
-    private fun clearRegionState() {
-        regionJob?.cancel()
-        regionJob = null
-        regionJobSpec = null
-        regionBitmap?.recycle()
-        regionBitmap = null
-        regionSpec = null
-    }
-
-    private fun drawAnyAvailableBitmap(canvas: Canvas, pageIndex: Int, screenRect: RectF) {
-        val snapshot = bitmapCache.snapshot()
-        for ((k, v) in snapshot) {
-            if (k.pageIndex == pageIndex && !v.isRecycled) {
-                canvas.drawBitmap(v, null, screenRect, bitmapPaint)
-                return
-            }
-        }
     }
 
     private fun drawHighlightsForPage(canvas: Canvas, pageIndex: Int, docPageRect: RectF) {
@@ -825,11 +714,7 @@ class PdfDocumentView @JvmOverloads constructor(
     // ── Layout & coordinate helpers ───────────────────────────────────────────
 
     private suspend fun loadPageSizes(renderer: MuPdfPageRenderer) {
-        val sizes = ArrayList<SizeF>(renderer.pageCount)
-        for (i in 0 until renderer.pageCount) {
-            val size = renderer.pageSize(i) ?: SizeF(595f, 842f) // A4 fallback
-            sizes.add(size)
-        }
+        val sizes = renderer.allPageSizes()
         // Identity guard (like prefetchLinks / the word cache): a load that
         // outraced its cancellation on swap must not leave the old document's
         // sizes against the new document's pageCount — onDraw and jumpToPage
@@ -1667,84 +1552,71 @@ class PdfDocumentView @JvmOverloads constructor(
 
     // ── Page rendering scheduling ─────────────────────────────────────────────
 
-    private fun schedulePageRender(pageIndex: Int, scaleBucket: Int, zoom: Float) {
+    // The render coroutines use Dispatchers.Main, not Main.immediate: they start
+    // after onDraw returns, so a job is always registered before it can finish.
+
+    // @spec VIEW-RENDER-005, VIEW-RENDER-007
+    private fun scheduleBaseRender(pageIndex: Int) {
         val r = renderer ?: return
-        val key = CacheKey(pageIndex, scaleBucket)
-        if (inFlightRenders.containsKey(key)) return
-        if (bitmapCache.get(key) != null) return
-        val renderScale = cappedRenderScale(pageIndex, fitScale * scaleBucketToZoom(scaleBucket))
-        val job = scope.launch(Dispatchers.Main.immediate) {
-            val bitmap = r.renderPage(pageIndex, renderScale) ?: run {
-                inFlightRenders.remove(key)
-                return@launch
+        val size = pageSizes[pageIndex]
+        val scale = layers.baseScale(size.width, size.height, fitScale)
+        val failures = baseFailures[pageIndex] ?: 0
+        if (pageIndex in baseRenders || failures >= MAX_BASE_ATTEMPTS || !layers.needsBase(pageIndex, scale)) return
+        baseRenders[pageIndex] = scope.launch(Dispatchers.Main) {
+            val quality = 1f / (1 shl failures)
+            val bitmap = r.renderPage(pageIndex, scale * quality)
+            baseRenders.remove(pageIndex)
+            if (bitmap == null) {
+                baseFailures[pageIndex] = failures + 1
+            } else {
+                baseFailures.remove(pageIndex)
+                layers.putBase(pageIndex, scale, bitmap, layerWindow, quality)
             }
-            inFlightRenders.remove(key)
-            // Renderer might have been swapped while we were rendering; guard.
-            if (this@PdfDocumentView.renderer !== r) {
-                bitmap.recycle()
-                return@launch
-            }
-            bitmapCache.put(key, bitmap)
             invalidate()
         }
-        inFlightRenders[key] = job
+    }
+
+    // @spec VIEW-BIG-001, VIEW-RENDER-003
+    private fun scheduleTileRender(shown: List<VisiblePage>, zoom: Float) {
+        val r = renderer ?: return
+        if (tileJob != null) return
+        val request = layers.nextTile(shown, fitScale, zoom) { page, wanted -> tileFailures[page] == wanted } ?: return
+        tileJob = scope.launch(Dispatchers.Main) {
+            val region = request.region
+            val bitmap = r.renderRegion(
+                request.page, request.scale, region.left, region.top, region.right, region.bottom,
+            )
+            tileJob = null
+            if (bitmap == null) {
+                tileFailures[request.page] = request.wantedScale
+            } else {
+                layers.putTile(request, bitmap)
+            }
+            invalidate()
+        }
     }
 
     private fun cancelAllRenders() {
-        for ((_, job) in inFlightRenders) job.cancel()
-        inFlightRenders.clear()
+        for (job in baseRenders.values) job.cancel()
+        baseRenders.clear()
+        baseFailures.clear()
+        tileJob?.cancel()
+        tileJob = null
+        tileFailures.clear()
     }
 
-    /**
-     * Cancel in-flight renders the current frame no longer needs: any whose page is
-     * outside [firstPage]..[lastPage], plus visible-range pages rendered at a stale
-     * [currentBucket] (superseded by a zoom change). A render already inside its
-     * native toPixmap can't be interrupted (MuPDF's toPixmap takes no abort cookie),
-     * but cancelling frees coroutines still queued on the permit and discards stale
-     * results, which is what keeps permit=1 responsive.
-     */
-    private fun cancelStaleRenders(firstPage: Int, lastPage: Int, currentBucket: Int) {
-        if (inFlightRenders.isEmpty()) return
-        val it = inFlightRenders.entries.iterator()
-        while (it.hasNext()) {
-            val (key, job) = it.next()
-            val offscreen = key.pageIndex < firstPage || key.pageIndex > lastPage
-            // Off-screen prefetch renders use bucket 0; don't treat those as stale.
-            val staleBucket = key.scaleBucket != 0 && key.scaleBucket != currentBucket
-            if (offscreen || staleBucket) {
+    /** Free the render queue of pages flung past before their turn came. */
+    private fun cancelOffscreenRenders() {
+        val renders = baseRenders.entries.iterator()
+        while (renders.hasNext()) {
+            val (page, job) = renders.next()
+            if (page !in layerWindow) {
                 job.cancel()
-                it.remove()
+                renders.remove()
             }
         }
-    }
-
-    /**
-     * Clamp a desired render scale so a single page bitmap never exceeds
-     * [MAX_BITMAP_BYTES] or [MAX_DIM] on either axis. Without this, high zoom
-     * buckets render multi-hundred-MB bitmaps that either OOM or — being larger
-     * than the LRU cache — get evicted the instant they are inserted, producing
-     * an endless render→evict→invalidate loop that looks like the page "snapping
-     * back" to a low-resolution view. Capping keeps every render cacheable and
-     * stable; extreme zoom is rendered a touch soft rather than thrashing.
-     */
-    private fun cappedRenderScale(pageIndex: Int, desired: Float): Float {
-        val sz = pageSizes.getOrNull(pageIndex) ?: return desired
-        val s = OversizedPageMath.cappedScale(sz.width, sz.height, desired, MAX_DIM, maxBitmapBytes)
-        return max(s, 0.1f)
-    }
-
-    private fun scaleBucketFor(zoom: Float): Int = when {
-        zoom <= 1.25f -> 0
-        zoom <= 2.5f -> 1
-        zoom <= 5f -> 2
-        else -> 3
-    }
-
-    private fun scaleBucketToZoom(bucket: Int): Float = when (bucket) {
-        0 -> 1f
-        1 -> 2f
-        2 -> 4f
-        else -> 8f
+        baseFailures.keys.retainAll { it in layerWindow }
+        tileFailures.keys.retainAll { it in layerWindow }
     }
 
     // ── Listener emit helpers ─────────────────────────────────────────────────
@@ -1776,10 +1648,6 @@ class PdfDocumentView @JvmOverloads constructor(
         }
     }
 
-    // ── Cache key ─────────────────────────────────────────────────────────────
-
-    private data class CacheKey(val pageIndex: Int, val scaleBucket: Int)
-
     companion object {
         const val ZOOM_MIN = 1f
         const val ZOOM_MID = 3.25f
@@ -1793,8 +1661,7 @@ class PdfDocumentView @JvmOverloads constructor(
         private const val CACHE_FLOOR_MB = 24
         private const val CACHE_CEIL_MB = 96
 
-        /** Hard cap on either bitmap dimension. */
-        private const val MAX_DIM = 4096f
+        private const val MAX_BASE_ATTEMPTS = 3
 
         // Fast-scroll thumb
         private const val THUMB_W_DP = 6f

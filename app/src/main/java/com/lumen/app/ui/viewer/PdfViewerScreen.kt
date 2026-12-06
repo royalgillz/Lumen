@@ -550,6 +550,10 @@ fun PdfViewerScreen(
             val result = snackbarHostState.showSnackbar(
                 message = "Resume from p. ${lastPage + 1}",
                 actionLabel = "Go",
+                // An action snackbar otherwise defaults to Indefinite.
+                // @spec VIEW-RESUME-001
+                withDismissAction = true,
+                duration = SnackbarDuration.Long,
             )
             if (result == SnackbarResult.ActionPerformed) {
                 pdfDocView.value?.jumpToPage(lastPage, animate = true)
