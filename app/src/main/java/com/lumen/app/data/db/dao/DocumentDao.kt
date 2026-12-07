@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import com.lumen.app.data.db.entity.DocumentEntity
 import kotlinx.coroutines.flow.Flow
@@ -45,6 +46,57 @@ interface DocumentDao {
 
     @Query("UPDATE documents SET status = :status, pageCount = :pageCount, indexedAt = :indexedAt WHERE id = :id")
     suspend fun markIndexed(id: Long, status: String, pageCount: Int, indexedAt: Long)
+
+    // --- Resumable indexing (DocumentIndexer) ---
+    // @spec LIB-IDX-005, LIB-IDX-006
+
+    @Query("UPDATE documents SET indexAttempts = :attempts WHERE id = :id")
+    suspend fun setIndexAttempts(id: Long, attempts: Int)
+
+    @Query("UPDATE documents SET indexAttempts = indexAttempts + 1 WHERE id = :id")
+    suspend fun addIndexAttempt(id: Long)
+
+    @Query("UPDATE documents SET indexAttempts = MAX(indexAttempts - 1, 0) WHERE id = :id")
+    suspend fun removeIndexAttempt(id: Long)
+
+    @Query("UPDATE documents SET indexAttempts = MIN(indexAttempts, :max) WHERE id = :id")
+    suspend fun capIndexAttempts(id: Long, max: Int)
+
+    // Everything the text stage learns, in one write: a non-zero pageCount is what
+    // tells a later run that this stage is complete.
+    @Query("UPDATE documents SET pageCount = :pageCount, derivedTitle = :title, author = :author WHERE id = :id")
+    suspend fun finishText(id: Long, pageCount: Int, title: String, author: String?)
+
+    @Query("UPDATE documents SET status = :status, indexAttempts = :attempts WHERE id = :id")
+    suspend fun giveUp(id: Long, status: String, attempts: Int)
+
+    @Query("SELECT * FROM documents WHERE treeUri = :treeUri AND ephemeralExpiresAt IS NULL")
+    suspend fun getByTreeUri(treeUri: String): List<DocumentEntity>
+
+    /**
+     * The user asked for this document again. One that is indexed starts over; one
+     * that failed keeps what it has and gets its unreadable pages and its attempts
+     * back.
+     */
+    // @spec LIB-IDX-010
+    @Transaction
+    suspend fun requestReindex(id: Long) {
+        deletePagesIfIndexed(id)
+        retryFailedPages(id)
+        markRequested(id)
+    }
+
+    @Query("DELETE FROM pages WHERE docId IN (SELECT id FROM documents WHERE id = :id AND status = 'indexed')")
+    suspend fun deletePagesIfIndexed(id: Long)
+
+    @Query("UPDATE pages SET ocrState = 1 WHERE docId = :id AND ocrState = 2")
+    suspend fun retryFailedPages(id: Long)
+
+    @Query(
+        "UPDATE documents SET pageCount = CASE WHEN status = 'indexed' THEN 0 ELSE pageCount END, " +
+            "indexAttempts = 0, status = 'pending' WHERE id = :id"
+    )
+    suspend fun markRequested(id: Long)
 
     @Query("DELETE FROM documents WHERE id = :id")
     suspend fun delete(id: Long)
@@ -119,10 +171,8 @@ interface DocumentDao {
     """)
     fun observeFolderStats(): Flow<List<FolderStatsRow>>
 
-    // The indexer's post-extraction write: derived title and metadata author
-    // land together, both recomputed from the file just read.
-    @Query("UPDATE documents SET derivedTitle = :title, author = :author WHERE id = :id")
-    suspend fun updateDerivedTitleAndAuthor(id: Long, title: String, author: String?)
+    @Query("UPDATE documents SET derivedTitle = :title WHERE id = :id")
+    suspend fun updateDerivedTitle(id: Long, title: String)
 
     // The backfill's write — conditional so it can only fill a never-attempted
     // row: a metadata-derived title the indexer wrote after the backfill took

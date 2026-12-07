@@ -30,7 +30,7 @@ import com.lumen.app.data.text.TextNormalizer
         DocumentTitleEntity::class,
         ExternalOpenEntity::class,
     ],
-    version = 14,
+    version = 15,
     exportSchema = true
 )
 abstract class LumenDatabase : RoomDatabase() {
@@ -178,6 +178,38 @@ abstract class LumenDatabase : RoomDatabase() {
                 )
                 database.execSQL(
                     "ALTER TABLE documents ADD COLUMN ephemeralExpiresAt INTEGER"
+                )
+            }
+        }
+
+        // Resumable indexing: how often the process died while working on a
+        // document, and which of its pages still wait for text recognition.
+        // Existing rows read as "finished, nothing pending", except documents that
+        // were called indexed although not one word of them was stored: older builds
+        // gave up on slow or failed text recognition without saying so. Those wait
+        // for the next scan, which reads just their pages.
+        // @spec LIB-IDX-005, LIB-IDX-006, LIB-IDX-013
+        val MIGRATION_14_15 = object : Migration(14, 15) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    "ALTER TABLE documents ADD COLUMN indexAttempts INTEGER NOT NULL DEFAULT 0"
+                )
+                database.execSQL(
+                    "ALTER TABLE pages ADD COLUMN ocrState INTEGER NOT NULL DEFAULT 0"
+                )
+                // Unfinished rows of older builds hold pages of unknown completeness. A
+                // file time that matches nothing makes the next scan start them over;
+                // their pages are not deleted here, where cascades are off.
+                database.execSQL(
+                    "UPDATE documents SET lastModified = -1, sizeBytes = 0 WHERE status != 'indexed'"
+                )
+                database.execSQL(
+                    "UPDATE documents SET status = 'pending' WHERE status = 'indexed' AND pageCount > 0 " +
+                        "AND id NOT IN (SELECT p.docId FROM pages p JOIN page_text t ON t.pageId = p.id)"
+                )
+                database.execSQL(
+                    "UPDATE pages SET ocrState = 1 WHERE docId IN (SELECT id FROM documents " +
+                        "WHERE status = 'pending')"
                 )
             }
         }

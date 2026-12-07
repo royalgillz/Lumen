@@ -45,19 +45,28 @@ interface PageTextDao {
     ): List<PageSearchRow>
 
     // Page-0 text for title derivation (indexing recomputes; backfill fills NULLs).
+    // Only its start: a title is in the first lines, and a row larger than the 2 MB
+    // cursor window cannot be read at all.
     @Query("""
-        SELECT t.text FROM page_text t
+        SELECT substr(t.text, 1, 4000) FROM page_text t
         JOIN pages p ON t.pageId = p.id
         WHERE p.docId = :docId AND p.pageNumber = 0
         LIMIT 1
     """)
     suspend fun pageZeroText(docId: Long): String?
 
+    @Query("SELECT text FROM page_text WHERE pageId = :pageId")
+    suspend fun textForPage(pageId: Long): String?
+
+    @Query("SELECT COUNT(*) FROM page_text t JOIN pages p ON t.pageId = p.id WHERE p.docId = :docId")
+    suspend fun countForDocument(docId: Long): Int
+
     // Original text for the displayed rows only — snippets are built in Kotlin
     // from original text (the FTS column holds normalized text), and fetching
     // the whole candidate pool would move megabytes per keystroke.
+    // Capped for the same cursor-window reason as pageZeroText.
     // @spec SEARCH-SNIP-003
-    @Query("SELECT pageId, text FROM page_text WHERE pageId IN (:pageIds)")
+    @Query("SELECT pageId, substr(text, 1, 500000) AS text FROM page_text WHERE pageId IN (:pageIds)")
     suspend fun textsForPages(pageIds: List<Long>): List<PageTextRow>
 
     @Query("""

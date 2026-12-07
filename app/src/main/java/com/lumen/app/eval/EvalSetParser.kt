@@ -11,7 +11,7 @@ import org.json.JSONException
 object EvalSetParser {
 
     fun parse(text: String): EvalParse {
-        val body = text.removePrefix("﻿").trim()
+        val body = text.removePrefix("\uFEFF").trim()
         if (body.isEmpty()) return EvalParse(emptyList(), listOf("File is empty."))
 
         val array = try {

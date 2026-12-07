@@ -9,6 +9,7 @@ import com.lumen.app.data.fs.SafRepository
 import com.lumen.app.domain.model.DocumentTitles
 import com.lumen.app.domain.model.ExternalOpensGate
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.withLock
 import com.lumen.app.domain.usecase.IndexLibraryUseCase
 import com.lumen.app.ui.navigation.NavLayoutMode
@@ -90,12 +91,18 @@ class MainViewModel @Inject constructor(
         // @spec LIB-TTL-008, LIB-TTL-013
         viewModelScope.launch(Dispatchers.IO) {
             documentDao.docsNeedingTitles().forEach { doc ->
-                val derived = DocumentTitles.deriveTitle(
-                    metadataTitle = null,
-                    pageZeroText = pageTextDao.pageZeroText(doc.id),
-                    filename = doc.filename,
-                )
-                documentDao.updateDerivedTitleIfUnset(doc.id, derived)
+                // One unreadable row must not end the loop, or the app, at every start.
+                try {
+                    val derived = DocumentTitles.deriveTitle(
+                        metadataTitle = null,
+                        pageZeroText = pageTextDao.pageZeroText(doc.id),
+                        filename = doc.filename,
+                    )
+                    documentDao.updateDerivedTitleIfUnset(doc.id, derived)
+                } catch (_: android.database.SQLException) {
+                } catch (_: IllegalStateException) {
+                    ensureActive()
+                }
             }
         }
 

@@ -3,10 +3,10 @@ package com.lumen.app.data.ocr
 import kotlin.math.ceil
 
 /**
- * Pure math for strip-based OCR of extreme-aspect pages (GoodNotes-style
- * exports: one page, many thousands of points tall). Rendering such a page
- * whole at OCR resolution allocates a bitmap in the hundred-MB class and
- * fails; instead the page is rendered as full-width vertical strips, each
+ * Pure math for strip-based OCR of pages too large for one bitmap: GoodNotes-style
+ * exports (one page, many thousands of points tall), and photos saved as PDF at one
+ * point per pixel. Rendering such a page whole at OCR resolution allocates a bitmap
+ * in the hundred-MB class and fails; instead the page is rendered as full-width vertical strips, each
  * within the bitmap budget, OCR'd independently, and re-assembled.
  *
  * Bands tile the page height exactly (no gaps, no overlap); each band's
@@ -20,7 +20,17 @@ import kotlin.math.ceil
 // @spec LIB-BIG-001
 object OcrStrips {
 
-    /** A page qualifies for strips only past this height:width ratio. */
+    private const val SCALE = 120f / 72f
+
+    /** Most pixels in one bitmap, 32 MB. Letter, A4 and A3 are far below it. */
+    const val MAX_PIECE_PIXELS = 8_000_000f
+
+    /** Past this many pixels across its SHORT side a page gains nothing from more
+     *  resolution. The long side does not count: a wide, low page shrunk to fit
+     *  would become unreadable. */
+    private const val MAX_SHORT_SIDE_PX = 4096f
+
+    /** A page under [MAX_PIECE_PIXELS] is cut only past this height:width ratio. */
     const val ASPECT_THRESHOLD = 3f
 
     /** Render overlap beyond each band edge, in page points (~2 text lines). */
@@ -44,7 +54,25 @@ object OcrStrips {
 
     fun needsStrips(pageWPt: Float, pageHPt: Float, scale: Float, maxStripPx: Int = MAX_STRIP_PX): Boolean {
         if (pageWPt <= 0f || pageHPt <= 0f || scale <= 0f) return false
-        return pageHPt > pageWPt * ASPECT_THRESHOLD && pageHPt * scale > maxStripPx
+        return pageWPt * scale * pageHPt * scale > MAX_PIECE_PIXELS ||
+            (pageHPt > pageWPt * ASPECT_THRESHOLD && pageHPt * scale > maxStripPx)
+    }
+
+    /** Pixels per point to recognise a page at: 120 dpi, less for huge pages. */
+    fun scaleFor(pageWPt: Float, pageHPt: Float): Float =
+        minOf(SCALE, MAX_SHORT_SIDE_PX / minOf(pageWPt, pageHPt).coerceAtLeast(1f))
+
+    /** [bands] sized for this page: strips within the pixel budget at the page's
+     *  width, and an overlap that grows with it, because text on a photo-sized page
+     *  is itself larger than [OVERLAP_PT] assumes. */
+    fun bandsFor(pageWPt: Float, pageHPt: Float, scale: Float): List<Band> {
+        val stripPx = minOf(MAX_STRIP_PX.toFloat(), MAX_PIECE_PIXELS / (pageWPt * scale)).coerceAtLeast(1f)
+        return bands(
+            pageHPt = pageHPt,
+            scale = scale,
+            maxStripPx = stripPx.toInt(),
+            overlapPt = maxOf(OVERLAP_PT, pageWPt * 0.04f).coerceAtMost(stripPx / scale / 4f),
+        )
     }
 
     /**

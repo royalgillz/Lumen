@@ -77,11 +77,11 @@ class DocumentDaoTest {
 
     // @spec LIB-TTL-012
     @Test
-    fun updateDerivedTitleAndAuthor_writesBothColumns() = runTest {
+    fun finishText_writesBothColumns() = runTest {
         seed(reportsTree, "a.pdf")
         val doc = db.documentDao().observeAll().first().single()
 
-        db.documentDao().updateDerivedTitleAndAuthor(doc.id, "Visa Approval Notice", "Jane Doe")
+        db.documentDao().finishText(doc.id, 1, "Visa Approval Notice", "Jane Doe")
 
         val updated = db.documentDao().getById(doc.id)!!
         assertEquals("Visa Approval Notice", updated.derivedTitle)
@@ -99,7 +99,7 @@ class DocumentDaoTest {
         db.documentDao().updateDerivedTitleIfUnset(doc.id, "Backfill Guess")
         assertEquals("Backfill Guess", db.documentDao().getById(doc.id)!!.derivedTitle)
 
-        db.documentDao().updateDerivedTitleAndAuthor(doc.id, "Metadata Title", null)
+        db.documentDao().finishText(doc.id, 1, "Metadata Title", null)
         db.documentDao().updateDerivedTitleIfUnset(doc.id, "Late Backfill Guess")
         assertEquals("Metadata Title", db.documentDao().getById(doc.id)!!.derivedTitle)
     }

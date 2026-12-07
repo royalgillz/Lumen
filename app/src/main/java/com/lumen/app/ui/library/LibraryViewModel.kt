@@ -99,8 +99,8 @@ class LibraryViewModel @Inject constructor(
         val parsed = treeUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) } ?: return
         workManager.enqueueUniqueWork(
             "index_$parsed",
-            ExistingWorkPolicy.KEEP,
-            IndexWorker.buildRequest(parsed),
+            ExistingWorkPolicy.REPLACE,
+            IndexWorker.buildRequest(parsed, force = true),
         )
     }
 
@@ -250,13 +250,18 @@ class LibraryViewModel @Inject constructor(
 
     fun retryDocument(doc: DocumentEntity) {
         viewModelScope.launch {
-            libraryRepository.resetDocumentStatus(doc.id)
-            val treeUri = doc.treeUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) } ?: return@launch
-            workManager.enqueueUniqueWork(
-                "index_$treeUri",
-                ExistingWorkPolicy.KEEP,
-                IndexWorker.buildRequest(treeUri),
-            )
+            val (name, request) = when {
+                doc.treeUri.isNotBlank() ->
+                    "index_${doc.treeUri}" to IndexWorker.buildRequest(Uri.parse(doc.treeUri))
+                doc.ephemeralExpiresAt != null ->
+                    "index_external_${doc.uri}" to IndexWorker.buildExternalRequest(Uri.parse(doc.uri), doc.filename)
+                // Nothing would ever read it again, so leave what it has.
+                else -> return@launch
+            }
+            libraryRepository.requestReindex(doc.id)
+            // After a running pass, not dropped in its favour: that pass has already
+            // decided which files it will read.
+            workManager.enqueueUniqueWork(name, ExistingWorkPolicy.APPEND_OR_REPLACE, request)
         }
     }
 }

@@ -78,7 +78,9 @@ class PfdSeekableStream private constructor(
 
 /**
  * Opens a MuPDF [Document] from a SAF [Uri], runs [block], then guarantees the
- * document and its backing fd are closed. Returns null on any failure.
+ * document and its backing fd are closed. Returns null on any failure;
+ * [onLocked] is called first when the failure is a missing or wrong password.
+ * Cancellation is not a failure and is rethrown.
  *
  * Suitable for short-lived one-shot tasks (OCR page render, thumbnail, highlight
  * rect extraction). For the viewer session, hold the document open across many
@@ -92,6 +94,7 @@ inline fun <R> withMuPdfDocument(
     context: Context,
     uri: Uri,
     password: String? = null,
+    onLocked: () -> Unit = {},
     block: (Document) -> R,
 ): R? {
     val stream = try {
@@ -110,10 +113,14 @@ inline fun <R> withMuPdfDocument(
     }
     try {
         if (doc.needsPassword()) {
-            if (password.isNullOrEmpty()) return null
-            if (!doc.authenticatePassword(password)) return null
+            if (password.isNullOrEmpty() || !doc.authenticatePassword(password)) {
+                onLocked()
+                return null
+            }
         }
         return block(doc)
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
     } catch (_: Throwable) {
         return null
     } finally {

@@ -26,6 +26,5 @@ class LibraryRepository @Inject constructor(
 
     fun hasPermissionFor(uri: Uri): Boolean = safRepository.hasPersistedPermission(uri)
 
-    suspend fun resetDocumentStatus(id: Long) =
-        documentDao.updateStatus(id, DocumentEntity.STATUS_PENDING)
+    suspend fun requestReindex(id: Long) = documentDao.requestReindex(id)
 }

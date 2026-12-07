@@ -74,4 +74,41 @@ class OcrStripsTest {
         assertEquals("hello world\nnext", OcrStrips.assembleText(words))
         assertEquals("", OcrStrips.assembleText(emptyList()))
     }
+
+    // No page size may ask for more than one budget-sized bitmap at a time, and the
+    // usual paper sizes are still read whole, where column order is kept.
+    // @spec LIB-BIG-001
+    @Test
+    fun everyPageSize_staysInsideThePixelBudget() {
+        fun pieces(w: Float, h: Float): Int {
+            val s = OcrStrips.scaleFor(w, h)
+            if (!OcrStrips.needsStrips(w, h, s)) {
+                assertTrue("$w x $h whole", w * s * h * s <= OcrStrips.MAX_PIECE_PIXELS)
+                return 1
+            }
+            val bands = OcrStrips.bandsFor(w, h, s)
+            assertEquals(h, bands.last().bandBottomPt, 1e-2f)
+            for (b in bands) {
+                val px = w * s * (b.renderBottomPt - b.renderTopPt) * s
+                assertTrue("$w x $h strip of $px px", px <= OcrStrips.MAX_PIECE_PIXELS * 1.01f)
+            }
+            return bands.size
+        }
+        assertEquals(1, pieces(612f, 792f))     // Letter
+        assertEquals(1, pieces(595f, 842f))     // A4
+        assertEquals(1, pieces(842f, 1191f))    // A3
+        assertTrue(pieces(3024f, 4032f) in 2..6)   // phone photo, one point per pixel
+        assertTrue(pieces(8000f, 600f) in 2..6)    // panorama
+        assertTrue(pieces(14400f, 14400f) in 2..6) // the largest page a PDF can have
+        assertTrue(pieces(1000f, 20000f) > 1)      // GoodNotes-style
+    }
+
+    // A wide, low page must not be shrunk to fit: its text would be unreadable.
+    // @spec LIB-BIG-001
+    @Test
+    fun scale_isReducedOnlyByTheShortSide() {
+        assertEquals(scale, OcrStrips.scaleFor(8000f, 600f), 1e-3f)
+        assertEquals(scale, OcrStrips.scaleFor(612f, 15000f), 1e-3f)
+        assertTrue(OcrStrips.scaleFor(4000f, 6000f) < scale)
+    }
 }

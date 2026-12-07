@@ -1,5 +1,6 @@
 package com.lumen.app.worker
 
+import android.app.ActivityManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
@@ -9,6 +10,7 @@ import android.os.Build
 import android.provider.DocumentsContract
 import androidx.core.app.NotificationCompat
 import androidx.hilt.work.HiltWorker
+import androidx.work.BackoffPolicy
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequest
@@ -17,44 +19,25 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.lumen.app.R
 import com.lumen.app.data.db.dao.DocumentDao
-import com.lumen.app.data.db.dao.PageDao
-import com.lumen.app.data.db.dao.PageTextDao
 import com.lumen.app.data.db.entity.DocumentEntity
-import com.lumen.app.data.db.entity.PageEntity
-import com.lumen.app.data.db.entity.PageTextEntity
-import com.lumen.app.data.db.entity.mergeForReindex
-import com.lumen.app.domain.model.DocumentTitles
-import androidx.room.withTransaction
-import com.lumen.app.data.db.LumenDatabase
 import com.lumen.app.data.fs.PdfFile
 import com.lumen.app.data.fs.PdfScanner
 import com.lumen.app.data.fs.caseRenameTempTarget
-import com.lumen.app.data.ocr.MlKitOcrEngine
-import com.lumen.app.data.ocr.OcrStrips
-import com.lumen.app.data.ocr.OcrWordBoxes
-import com.lumen.app.data.ocr.TesseractOcrEngine
-import com.lumen.app.data.pdf.PdfPageRenderer
-import com.lumen.app.data.pdf.PdfTextExtractor
-import com.lumen.app.data.text.TextNormalizer
+import com.lumen.app.data.ocr.OcrBusyException
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.TimeUnit
 
 @HiltWorker
 class IndexWorker @AssistedInject constructor(
     @Assisted private val context: Context,
     @Assisted workerParams: WorkerParameters,
     private val pdfScanner: PdfScanner,
-    private val pdfTextExtractor: PdfTextExtractor,
-    private val pdfPageRenderer: PdfPageRenderer,
-    private val mlKitOcrEngine: MlKitOcrEngine,
-    private val tesseractOcrEngine: TesseractOcrEngine,
-    private val database: LumenDatabase,
+    private val documentIndexer: DocumentIndexer,
     private val documentDao: DocumentDao,
-    private val pageDao: PageDao,
-    private val pageTextDao: PageTextDao,
 ) : CoroutineWorker(context, workerParams) {
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
@@ -69,7 +52,15 @@ class IndexWorker @AssistedInject constructor(
         val folderUri = inputData.getString(KEY_FOLDER_URI)
             ?.let { Uri.parse(it) }
             ?: return@withContext Result.failure()
-        val force = inputData.getBoolean(KEY_FORCE, false)
+        val redoBefore = inputData.getLong(KEY_REDO_BEFORE, 0L)
+        // A re-index also gives failed documents another chance, but only once per
+        // request: a file that kills the app must not get one on every restart.
+        // @spec LIB-IDX-010
+        if (redoBefore > 0 && runAttemptCount == 0) {
+            documentDao.getByTreeUri(folderUri.toString())
+                .filter { it.status == DocumentEntity.STATUS_ERROR }
+                .forEach { documentDao.requestReindex(it.id) }
+        }
 
         // Every normal folder pass starts by sweeping expired ephemeral docs —
         // a cheap no-op when nothing expired, and it keeps TTL enforcement
@@ -77,7 +68,7 @@ class IndexWorker @AssistedInject constructor(
         // @spec LIB-EXT-015
         documentDao.purgeExpiredEphemeral(System.currentTimeMillis())
 
-        setForeground(buildForegroundInfo("Scanning for PDFs…"))
+        if (!showProgress("Scanning for PDFs…")) return@withContext Result.retry()
 
         val scanned = try {
             pdfScanner.scanTree(folderUri)
@@ -88,33 +79,79 @@ class IndexWorker @AssistedInject constructor(
         // the loop and the vanished-cleanup `seen` set hold the final URIs.
         val pdfs = scanned.map { recoverInterruptedCaseRename(it) }
 
-        if (pdfs.isEmpty()) {
-            // Folder whose PDFs were all deleted must empty out of the index too
-            removeVanishedDocuments(folderUri, emptySet())
-            return@withContext Result.success()
-        }
+        // Before the reading, so that files deleted from the phone leave the index
+        // even when a long pass is stopped.
+        removeVanishedDocuments(folderUri, pdfs.map { it.uri.toString() }.toSet())
 
-        pdfs.forEachIndexed { index, pdf ->
-            setProgress(workDataOf(KEY_PROGRESS to index, KEY_TOTAL to pdfs.size))
-            setForeground(buildForegroundInfo("${index + 1} / ${pdfs.size}: ${pdf.filename}"))
-            val completed = try {
-                withTimeoutOrNull(indexTimeoutMs(pdf.sizeBytes)) {
-                    indexPdf(pdf, treeUri = folderUri.toString(), force = force)
-                } != null
-            } catch (_: Exception) {
-                false
-            }
-            if (!completed) {
-                documentDao.getByUri(pdf.uri.toString())?.id?.let { docId ->
-                    documentDao.updateStatus(docId, DocumentEntity.STATUS_ERROR)
-                }
+        val rows = documentDao.getByTreeUri(folderUri.toString()).associateBy { it.uri }
+        // Whatever the app died on goes last, so it cannot hold up the other files.
+        val todo = pdfs
+            .filter { needsIndexing(rows[it.uri.toString()], it, redoBefore) }
+            .sortedBy { (rows[it.uri.toString()]?.indexAttempts ?: 0) > 0 }
+
+        todo.forEachIndexed { index, pdf ->
+            val position = pdfs.size - todo.size + index
+            setProgress(workDataOf(KEY_PROGRESS to position, KEY_TOTAL to pdfs.size))
+            if (!showProgress("${position + 1} / ${pdfs.size}: ${pdf.filename}")) return@withContext Result.retry()
+            if (!indexOne(pdf, treeUri = folderUri.toString(), redoBefore = redoBefore)) {
+                return@withContext Result.retry()
             }
         }
-
-        val seen = pdfs.map { it.uri.toString() }.toSet()
-        removeVanishedDocuments(folderUri, seen)
 
         Result.success()
+    }
+
+    /** Indexes one file; a failure marks that file and the pass goes on. False when
+     *  text recognition has stopped responding, so the whole pass must wait. */
+    // @spec LIB-IDX-007, LIB-IDX-008
+    private suspend fun indexOne(
+        pdf: PdfFile,
+        treeUri: String,
+        redoBefore: Long = 0L,
+        ephemeralExpiresAt: Long? = null,
+    ): Boolean {
+        val failure = try {
+            documentIndexer.index(pdf, treeUri, redoBefore, ephemeralExpiresAt)
+            return true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            // Out of memory included: it belongs to this file, not to the app.
+            e
+        }
+        val busy = failure is OcrBusyException
+        documentDao.getByUri(pdf.uri.toString())?.let {
+            documentDao.updateStatus(it.id, if (busy) DocumentEntity.STATUS_PENDING else DocumentEntity.STATUS_ERROR)
+        }
+        return !busy
+    }
+
+    /**
+     * Shows the notification and runs as a foreground service while that is allowed.
+     * From the background Android refuses, and a refused attempt leaves WorkManager
+     * believing the work is in the foreground: it then ignores the system's request to
+     * stop. So don't try when it cannot work, and when it fails anyway return false:
+     * the caller must end this run with a retry, which clears that state.
+     */
+    // @spec LIB-IDX-012
+    private suspend fun showProgress(text: String): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val process = ActivityManager.RunningAppProcessInfo().also(ActivityManager::getMyMemoryState)
+            if (foregroundRefused ||
+                process.importance > ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE
+            ) {
+                return true
+            }
+        }
+        return try {
+            setForeground(buildForegroundInfo(text))
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: IllegalStateException) {
+            foregroundRefused = true
+            false
+        }
     }
 
     /**
@@ -168,7 +205,7 @@ class IndexWorker @AssistedInject constructor(
         // Access died between enqueue and run (or the provider is gone):
         // nothing was written, nothing to clean up.
         val pdf = queryExternalPdf(docUri) ?: return Result.failure()
-        setForeground(buildForegroundInfo(pdf.filename))
+        if (!showProgress(pdf.filename)) return Result.retry()
 
         val expiresAt = System.currentTimeMillis() + EPHEMERAL_TTL_MS
         // Restamp an existing row UP FRONT: the re-index merge deliberately
@@ -178,25 +215,14 @@ class IndexWorker @AssistedInject constructor(
         // DAO — a permanent row cannot be stamped.
         // @spec LIB-EXT-004, LIB-EXT-014
         if (existing != null) documentDao.setEphemeralExpiry(uriStr, expiresAt)
-        val completed = try {
-            withTimeoutOrNull(indexTimeoutMs(pdf.sizeBytes)) {
-                indexPdf(pdf, treeUri = "", force = false, ephemeralExpiresAt = expiresAt)
-            } != null
-        } catch (_: Exception) {
-            false
-        }
-        if (!completed) {
-            documentDao.getByUri(uriStr)?.id?.let { docId ->
-                documentDao.updateStatus(docId, DocumentEntity.STATUS_ERROR)
-            }
-        }
+        val done = indexOne(pdf, treeUri = "", ephemeralExpiresAt = expiresAt)
         // Rolling TTL: this pass exists because the document was just opened,
         // so whatever row survives it (fresh, merged, or skip-because-unchanged)
         // gets the full window. The DAO's ephemeral-only condition keeps a
         // permanent row from ever being demoted.
         // @spec LIB-EXT-004, LIB-EXT-014
         documentDao.setEphemeralExpiry(uriStr, expiresAt)
-        return Result.success()
+        return if (done) Result.success() else Result.retry()
     }
 
     /** Metadata for a single external document, queried directly (no tree to
@@ -233,201 +259,6 @@ class IndexWorker @AssistedInject constructor(
 
     private fun android.database.Cursor.longOrZero(col: Int): Long =
         if (col >= 0 && !isNull(col)) getLong(col) else 0L
-
-    private suspend fun indexPdf(
-        pdf: PdfFile,
-        treeUri: String,
-        force: Boolean,
-        ephemeralExpiresAt: Long? = null,
-    ) {
-        val uriStr = pdf.uri.toString()
-
-        val existing = documentDao.getByUri(uriStr)
-        // @spec LIB-IDX-003
-        if (!force
-            && existing != null
-            && existing.status == DocumentEntity.STATUS_INDEXED
-            && sameFileContents(
-                existingLastModified = existing.lastModified,
-                existingSize = existing.sizeBytes,
-                scannedLastModified = pdf.lastModified,
-                scannedSize = pdf.sizeBytes,
-            )) {
-            return
-        }
-
-        // REPLACE would wipe any column not threaded through; the merge preserves
-        // identity and user recency while this pass owns the extraction columns.
-        // @spec LIB-TTL-009
-        val docId = documentDao.upsert(
-            mergeForReindex(
-                existing,
-                DocumentEntity(
-                    uri = uriStr,
-                    filename = pdf.filename,
-                    treeUri = treeUri,
-                    status = DocumentEntity.STATUS_INDEXING,
-                    lastModified = pdf.lastModified,
-                    sizeBytes = pdf.sizeBytes,
-                    // Only seeds a FRESH row (the merge carries an existing
-                    // row's own expiry): ephemeral from birth, so no library
-                    // surface ever glimpses it mid-index.
-                    // @spec LIB-EXT-014
-                    ephemeralExpiresAt = ephemeralExpiresAt,
-                ),
-            )
-        )
-        pageDao.deleteByDocument(docId)
-
-        // Pass 1: extract text from every page via PdfBox
-        data class PageData(val index: Int, val text: String, val needsOcr: Boolean)
-        val pages = mutableListOf<PageData>()
-        var metadataTitle: String? = null
-        var metadataAuthor: String? = null
-        val outcome = pdfTextExtractor.extractAll(
-            pdf.uri,
-            onMetadata = { title, author ->
-                metadataTitle = title
-                metadataAuthor = author
-            },
-        ) { pageIndex, rawText ->
-            val needsOcr = rawText.trim().length < MIN_CHARS_TEXT_PDF
-            pages.add(PageData(pageIndex, rawText, needsOcr))
-        }
-
-        // Pass 2: OCR, open PdfRenderer once for all pages that need it.
-        // Normal pages arrive whole; extreme-aspect pages arrive as strips
-        // (rendering them whole allocates in the hundred-MB class and fails) —
-        // strip words are kept by the band owning their vertical center (the
-        // seam rule dedupes the render overlap) and re-based to full-page
-        // pixels so stored boxes stay page-normalised for viewer highlights.
-        // @spec LIB-BIG-001
-        val ocrTexts = mutableMapOf<Int, String>()
-        val ocrBoxes = mutableMapOf<Int, String?>()
-        val ocrPageIndices = pages.filter { it.needsOcr }.map { it.index }
-        if (ocrPageIndices.isNotEmpty()) {
-            suspend fun recognizeWithFallback(bitmap: android.graphics.Bitmap): com.lumen.app.data.ocr.OcrResult {
-                val ml = mlKitOcrEngine.recognize(bitmap)
-                if (ml.text.length >= MIN_OCR_CHARS) return ml
-                val tess = tesseractOcrEngine.recognize(bitmap)
-                return if (tess.text.length > ml.text.length) tess else ml
-            }
-
-            val stripWords = mutableListOf<com.lumen.app.data.ocr.OcrWord>()
-            pdfPageRenderer.renderPagesInSession(pdf.uri, ocrPageIndices) { pageIndex, piece ->
-                try {
-                    when (piece) {
-                        is PdfPageRenderer.OcrPiece.WholePage -> {
-                            val chosen = recognizeWithFallback(piece.bitmap)
-                            ocrTexts[pageIndex] = chosen.text
-                            ocrBoxes[pageIndex] =
-                                OcrWordBoxes.encode(chosen.words, piece.bitmap.width, piece.bitmap.height)
-                        }
-                        is PdfPageRenderer.OcrPiece.Strip -> {
-                            // A fresh page's first strip clears any residue a
-                            // previous page's failed final strip left behind.
-                            if (piece.band.bandTopPt == 0f) stripWords.clear()
-                            val chosen = recognizeWithFallback(piece.bitmap)
-                            val offsetYPx = piece.band.renderTopPt * piece.scale
-                            for (word in chosen.words) {
-                                val centerYPt =
-                                    ((word.box.top + word.box.bottom) / 2f + offsetYPx) / piece.scale
-                                if (OcrStrips.keepsWord(piece.band, centerYPt)) {
-                                    stripWords.add(
-                                        com.lumen.app.data.ocr.OcrWord(
-                                            text = word.text,
-                                            box = android.graphics.Rect(
-                                                word.box.left,
-                                                (word.box.top + offsetYPx).toInt(),
-                                                word.box.right,
-                                                (word.box.bottom + offsetYPx).toInt(),
-                                            ),
-                                        )
-                                    )
-                                }
-                            }
-                            if (piece.band.isLast) {
-                                val pageWPx = (piece.pageWPt * piece.scale).toInt().coerceAtLeast(1)
-                                val pageHPx = (piece.pageHPt * piece.scale).toInt().coerceAtLeast(1)
-                                ocrTexts[pageIndex] = OcrStrips.assembleText(
-                                    stripWords.map {
-                                        Triple(it.text, it.box.top.toFloat(), it.box.bottom.toFloat())
-                                    }
-                                )
-                                ocrBoxes[pageIndex] =
-                                    OcrWordBoxes.encode(stripWords.toList(), pageWPx, pageHPx)
-                                stripWords.clear()
-                            }
-                        }
-                    }
-                } catch (_: Exception) {
-                    // Piece OCR failed; PdfBox text (or empty string) will be used instead
-                }
-            }
-        }
-
-        // Pass 3: write all pages + lines in a single transaction
-        database.withTransaction {
-            pages.forEach { page ->
-                val finalText = if (page.needsOcr) ocrTexts[page.index] ?: page.text else page.text
-                val usedOcr = page.needsOcr && ocrTexts[page.index]?.isNotEmpty() == true
-                val wordCount = finalText.trim()
-                    .split("\\s+".toRegex()).count { it.isNotEmpty() }
-                val pageId = pageDao.insert(
-                    PageEntity(
-                        docId = docId,
-                        pageNumber = page.index,
-                        isOcr = usedOcr,
-                        wordCount = wordCount,
-                        wordBoxesJson = if (usedOcr) ocrBoxes[page.index] else null,
-                    )
-                )
-                // Page-level FTS row: whole-page text so multi-word AND queries
-                // match across line breaks.
-                if (finalText.isNotBlank()) {
-                    // @spec SEARCH-NORM-003
-                    pageTextDao.insert(
-                        PageTextEntity(
-                            pageId = pageId,
-                            text = finalText,
-                            textNorm = TextNormalizer.normalize(finalText),
-                        )
-                    )
-                }
-            }
-        }
-
-        // A successful pass always recomputes the derived title and metadata
-        // author from the current file; the backfill only fills never-attempted
-        // title rows. A failed or encrypted pass never ran onMetadata, so
-        // writing here would blank a previously-good title and author with
-        // nulls — leave the carried values untouched on those outcomes.
-        // @spec LIB-TTL-008, LIB-TTL-012
-        if (outcome == PdfTextExtractor.Outcome.OK) {
-            val pageZeroText = pages.firstOrNull { it.index == 0 }?.let { p ->
-                if (p.needsOcr) ocrTexts[p.index] ?: p.text else p.text
-            }
-            documentDao.updateDerivedTitleAndAuthor(
-                docId,
-                DocumentTitles.deriveTitle(metadataTitle, pageZeroText, pdf.filename),
-                DocumentTitles.sanitizeAuthor(metadataAuthor),
-            )
-        }
-
-        when (outcome) {
-            PdfTextExtractor.Outcome.OK ->
-                documentDao.markIndexed(
-                    id = docId,
-                    status = DocumentEntity.STATUS_INDEXED,
-                    pageCount = pages.size,
-                    indexedAt = System.currentTimeMillis(),
-                )
-            PdfTextExtractor.Outcome.Encrypted ->
-                documentDao.updateStatus(docId, DocumentEntity.STATUS_ENCRYPTED)
-            PdfTextExtractor.Outcome.Error ->
-                documentDao.updateStatus(docId, DocumentEntity.STATUS_ERROR)
-        }
-    }
 
     private fun buildForegroundInfo(text: String): ForegroundInfo {
         ensureNotificationChannel()
@@ -469,7 +300,8 @@ class IndexWorker @AssistedInject constructor(
         const val KEY_FOLDER_URI = "folder_uri"
         const val KEY_PROGRESS = "progress"
         const val KEY_TOTAL = "total"
-        const val KEY_FORCE = "force"
+        /** When a re-index was asked for; documents finished before it are read again. */
+        const val KEY_REDO_BEFORE = "redo_before"
         /** Presence switches the worker into single-document ephemeral mode. */
         const val KEY_EXTERNAL_DOC_URI = "external_doc_uri"
         /** Fallback filename when the provider won't answer a name query. */
@@ -482,27 +314,22 @@ class IndexWorker @AssistedInject constructor(
         private const val CHANNEL_ID = "lumen_indexing"
         private const val NOTIFICATION_ID = 1001
 
-        // Pages yielding fewer chars from PdfBox are treated as image/scanned pages
-        private const val MIN_CHARS_TEXT_PDF = 50
-        // ML Kit result must have at least this many chars to skip Tesseract fallback
-        private const val MIN_OCR_CHARS = 5
+        /** Android refused the foreground service in this process; don't ask again. */
+        @Volatile private var foregroundRefused = false
 
-        /** Per-file extraction budget, tiered by size (OCR-heavy files are slow). */
-        private fun indexTimeoutMs(sizeBytes: Long): Long = when {
-            sizeBytes > 50 * 1024 * 1024 -> 30 * 60 * 1000L
-            sizeBytes > 10 * 1024 * 1024 -> 20 * 60 * 1000L
-            else -> 10 * 60 * 1000L
-        }
-
+        // Linear backoff: the default doubles, and an index interrupted a dozen times
+        // would sit still for hours while the app says "Indexing…".
+        // @spec LIB-IDX-012
         fun buildRequest(folderUri: Uri, force: Boolean = false): OneTimeWorkRequest =
             OneTimeWorkRequestBuilder<IndexWorker>()
                 .setInputData(
                     workDataOf(
                         KEY_FOLDER_URI to folderUri.toString(),
-                        KEY_FORCE to force,
+                        KEY_REDO_BEFORE to if (force) System.currentTimeMillis() else 0L,
                     )
                 )
                 .addTag(TAG)
+                .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.SECONDS)
                 .build()
 
         /** Single-document ephemeral request. Carries the shared [TAG] so the
@@ -517,6 +344,7 @@ class IndexWorker @AssistedInject constructor(
                     )
                 )
                 .addTag(TAG)
+                .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.SECONDS)
                 .build()
     }
 }

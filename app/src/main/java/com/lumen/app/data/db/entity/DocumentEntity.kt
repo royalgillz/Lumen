@@ -11,6 +11,8 @@ data class DocumentEntity(
     val filename: String,
     @ColumnInfo(defaultValue = "") val treeUri: String = "",
     val status: String = STATUS_PENDING,
+    /** Set once the text of every page is stored; on a row that is not indexed yet,
+     *  0 means that stage has not finished. */
     val pageCount: Int = 0,
     val lastModified: Long = 0L,
     val addedAt: Long = System.currentTimeMillis(),
@@ -31,6 +33,9 @@ data class DocumentEntity(
      *  surface; the purge deletes them past expiry (bookmarks and reading
      *  positions, keyed by URI outside this table, survive). */
     val ephemeralExpiresAt: Long? = null,
+    /** How many times the process died while working on this document; back to 0
+     *  whenever some of its work is saved. See DocumentIndexer. */
+    @ColumnInfo(defaultValue = "0") val indexAttempts: Int = 0,
 ) {
     companion object {
         const val STATUS_PENDING = "pending"

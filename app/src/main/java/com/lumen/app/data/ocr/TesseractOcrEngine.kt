@@ -37,22 +37,22 @@ class TesseractOcrEngine @Inject constructor(
         }
     }
 
-    override suspend fun recognize(bitmap: Bitmap): OcrResult =
+    override suspend fun recognize(bitmap: Bitmap): OcrResult? =
         withTimeoutOrNull(30_000L) {
             withContext(Dispatchers.IO) {
-                if (!trainedDataFile.exists()) return@withContext OcrResult("")
+                if (!trainedDataFile.exists()) return@withContext null
                 val api = TessBaseAPI()
                 try {
-                    if (!api.init(tessDataParent.absolutePath, "eng")) return@withContext OcrResult("")
+                    if (!api.init(tessDataParent.absolutePath, "eng")) return@withContext null
                     api.setImage(bitmap)
                     // Tesseract is only the fallback when ML Kit yields too little text;
                     // we keep the text but skip word boxes here to stay simple.
                     OcrResult(api.getUTF8Text() ?: "")
-                } catch (e: Exception) {
-                    OcrResult("")
+                } catch (_: Exception) {
+                    null
                 } finally {
                     api.recycle()
                 }
             }
-        } ?: OcrResult("")
+        }
 }
