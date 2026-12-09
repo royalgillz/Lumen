@@ -1,0 +1,188 @@
+package com.lumen.app.ui.search
+
+import android.app.Application
+import android.os.Looper
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.lifecycle.viewModelScope
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.lumen.app.WorkManagerRule
+import com.lumen.app.data.db.LumenDatabase
+import com.lumen.app.data.db.entity.DocumentEntity
+import com.lumen.app.data.db.entity.DocumentTitleEntity
+import com.lumen.app.data.db.entity.PageEntity
+import com.lumen.app.data.db.entity.PageTextEntity
+import com.lumen.app.data.fs.SafRepository
+import com.lumen.app.data.repository.SearchRepository
+import com.lumen.app.domain.usecase.IndexExternalDocumentUseCase
+import com.lumen.app.domain.usecase.KeepExternalAccessUseCase
+import com.lumen.app.domain.usecase.SearchUseCase
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.TestScope
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import java.io.File
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+/** Shown results follow the library, and how often they are checked. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+@OptIn(ExperimentalCoroutinesApi::class)
+class SearchRefreshTest {
+
+    @get:Rule
+    val work = WorkManagerRule()
+
+    private val app = ApplicationProvider.getApplicationContext<Application>()
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val screen = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val searches = AtomicInteger()
+    private lateinit var db: LumenDatabase
+    private lateinit var viewModel: SearchViewModel
+
+    @Before
+    fun setUp() {
+        db = Room.inMemoryDatabaseBuilder(app, LumenDatabase::class.java).allowMainThreadQueries()
+            .setQueryCallback({ sql, _ -> if ("MATCH" in sql) searches.incrementAndGet() }, Runnable::run)
+            .build()
+        val saf = SafRepository(
+            app,
+            PreferenceDataStoreFactory.create(scope = appScope) {
+                File.createTempFile("search", ".preferences_pb").also { it.delete() }
+            },
+        )
+        val repository = SearchRepository(db.pageTextDao(), db.documentDao(), db.bookmarkDao(), Dispatchers.Default)
+        viewModel = SearchViewModel(
+            app,
+            SearchUseCase(repository),
+            db.documentDao(),
+            db.documentTitleDao(),
+            db.externalOpenDao(),
+            work.workManager,
+            saf,
+            KeepExternalAccessUseCase(
+                app, db, db.externalOpenDao(), db.documentDao(), db.documentTitleDao(), db.renameDao(), saf,
+                IndexExternalDocumentUseCase(work.workManager, db.documentDao()),
+            ),
+            appScope,
+        )
+    }
+
+    @After
+    fun tearDown() {
+        screen.cancel()
+        viewModel.viewModelScope.cancel()
+        appScope.cancel()
+        db.close()
+    }
+
+    /** Lets the main thread and its clock run until [condition] holds. */
+    private fun await(what: String, condition: () -> Boolean) {
+        val end = System.currentTimeMillis() + 10_000
+        while (!condition() && System.currentTimeMillis() < end) {
+            shadowOf(Looper.getMainLooper()).idleFor(50, TimeUnit.MILLISECONDS)
+            Thread.sleep(5)
+        }
+        assertTrue(what, condition())
+    }
+
+    private fun idle(seconds: Int) = repeat(seconds * 20) {
+        shadowOf(Looper.getMainLooper()).idleFor(50, TimeUnit.MILLISECONDS)
+        Thread.sleep(5)
+    }
+
+    // @spec SEARCH-UI-016
+    @Test
+    fun shownResults_followALibraryThatChanges_withoutALoadingState() {
+        screen.launch { viewModel.results.collect {} }
+        viewModel.query.value = "walrus"
+        await("the search starts") { viewModel.isSearching.value }
+        await("and finds nothing yet") { !viewModel.isSearching.value }
+        assertTrue(viewModel.results.value.isEmpty())
+        val loading = mutableListOf<Boolean>()
+        screen.launch { viewModel.isSearching.collect { loading += it } }
+
+        val docId = runBlocking {
+            val id = db.documentDao().upsert(
+                DocumentEntity(uri = "content://d/a", filename = "a.pdf", status = DocumentEntity.STATUS_PENDING)
+            )
+            val page = db.pageDao().insert(PageEntity(docId = id, pageNumber = 0))
+            db.pageTextDao().insert(PageTextEntity(page, "a walrus", "a walrus"))
+            db.documentDao().updateStatus(id, DocumentEntity.STATUS_INDEXED)
+            id
+        }
+        await("an indexed document appears") { viewModel.results.value.size == 1 }
+
+        runBlocking { db.documentTitleDao().upsert(DocumentTitleEntity("content://d/a", "New name")) }
+        await("a new name appears") { viewModel.results.value.single().displayTitle == "New name" }
+
+        runBlocking { db.documentDao().delete(docId) }
+        await("a removed document goes") { viewModel.results.value.isEmpty() }
+        assertFalse("the list never went back to loading", loading.drop(1).contains(true))
+    }
+
+    // @spec SEARCH-UI-016
+    @Test
+    fun theIndexersOwnBookkeeping_doesNotRepeatTheSearch() {
+        val id = runBlocking { db.documentDao().upsert(DocumentEntity(uri = "content://d/a", filename = "a.pdf")) }
+        val visit = screen.launch { viewModel.results.collect {} }
+        viewModel.query.value = "walrus"
+        idle(seconds = 3)
+        val before = searches.get()
+        assertTrue("the search ran", before > 0)
+
+        repeat(5) {
+            runBlocking { db.documentDao().addIndexAttempt(id) }
+            idle(seconds = 3)
+        }
+        assertEquals(before, searches.get())
+
+        runBlocking { db.documentTitleDao().upsert(DocumentTitleEntity("content://d/a", "New name")) }
+        await("a title is a change") { searches.get() == before + 1 }
+
+        visit.cancel()
+        idle(seconds = 3)
+        screen.launch { viewModel.results.collect {} }
+        await("coming back refreshes") { searches.get() == before + 2 }
+    }
+
+    // @spec SEARCH-UI-016
+    @Test
+    fun aBurstOfChanges_isFollowedAtOnceThenSparsely_andNeverMissesTheLast() {
+        val burst = flow {
+            repeat(50) { i ->
+                emit(i)
+                delay(100)
+            }
+        }
+
+        val seen = mutableListOf<Int>()
+        // Not runTest: it fails on what earlier tests' database threads threw.
+        val clock = TestScope()
+        clock.launch { burst.atMostEvery(2_000).toList(seen) }
+        clock.testScheduler.advanceUntilIdle()
+
+        assertEquals(0, seen.first())
+        assertEquals(49, seen.last())
+        assertEquals(4, seen.size)
+    }
+}

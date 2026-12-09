@@ -10,10 +10,14 @@ data class Snippet(val text: String, val highlights: List<IntRange>)
  * SQL `snippet()`, which after the textNorm migration would display normalized
  * text ("80211" where the page says "802.11").
  */
-// @spec SEARCH-SNIP-001, SEARCH-SNIP-002, SEARCH-MATCH-004
+// @spec SEARCH-SNIP-001, SEARCH-SNIP-002, SEARCH-SNIP-005, SEARCH-MATCH-004
 object SnippetBuilder {
 
     private const val ELLIPSIS = "…"
+
+    /** Most characters shown before the match: a row has two short lines, and in
+     *  text without spaces one "word" is a whole line. */
+    private const val MAX_LEAD = 30
 
     /**
      * Windows around the first of [spans] (indices into [original]). With no
@@ -48,11 +52,14 @@ object SnippetBuilder {
             startWord = startWord.coerceAtLeast(0)
         }
 
-        val from = words[startWord].first
+        val from = sorted.firstOrNull()?.let { trimLead(original, words[startWord].first, it.first) }
+            ?: words[startWord].first
         val to = words[endWord].last
         val prefix = if (from > 0) ELLIPSIS else ""
         val suffix = if (to < original.length - 1) ELLIPSIS else ""
-        val text = prefix + original.substring(from, to + 1) + suffix
+        // One space for each line break or tab, so highlight positions stay valid.
+        val body = original.substring(from, to + 1).map { if (it.isWhitespace()) ' ' else it }.joinToString("")
+        val text = prefix + body + suffix
 
         val offset = prefix.length - from
         val highlights = sorted.mapNotNull { span ->
@@ -61,6 +68,16 @@ object SnippetBuilder {
             if (s <= e) (s + offset)..(e + offset) else null
         }
         return Snippet(text, highlights)
+    }
+
+    /** Moves the window start [from] to within [MAX_LEAD] characters of [match]:
+     *  to the next word if there is one, else into the unbroken text. */
+    // @spec SEARCH-SNIP-005
+    private fun trimLead(original: String, from: Int, match: Int): Int {
+        val earliest = match - MAX_LEAD
+        if (from >= earliest) return from
+        return (earliest..match).firstOrNull { original[it - 1].isWhitespace() && !original[it].isWhitespace() }
+            ?: if (original[earliest].isLowSurrogate()) earliest + 1 else earliest
     }
 
     /** Sorts spans and merges overlapping/contained ones (a query token that is

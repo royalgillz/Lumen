@@ -121,7 +121,6 @@ app/src/main/java/com/lumen/app/
 ## Permissions
 
 ```
-READ_EXTERNAL_STORAGE    — API 26–32 only; auto-removed on API 33+
 FOREGROUND_SERVICE       — background indexing notification
 FOREGROUND_SERVICE_DATA_SYNC
 RECEIVE_BOOT_COMPLETED   — reschedule indexing after reboot

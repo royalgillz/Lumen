@@ -54,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -68,8 +69,11 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.compose.ui.text.style.TextOverflow
 import com.lumen.app.BuildConfig
+import com.lumen.app.data.fs.libraryTreeCoversTree
 import com.lumen.app.domain.model.ScorerVariant
 import com.lumen.app.ui.common.folderDisplayName
 import com.lumen.app.ui.navigation.NavLayoutMode
@@ -78,7 +82,6 @@ import com.lumen.app.ui.icons.LumenBrandIcon
 import com.lumen.app.ui.icons.PrivacyIcon
 import com.lumen.app.ui.icons.SearchDocIcon
 import com.lumen.app.ui.icons.TrashIcon
-import com.lumen.app.ui.theme.Terracotta
 
 @Composable
 fun SettingsScreen(
@@ -103,6 +106,18 @@ fun SettingsScreen(
     val themeMode by viewModel.themeMode.collectAsState()
     val scorerVariant by viewModel.scorerVariant.collectAsState()
 
+    // @spec LIB-CNT-007
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.recheckFolderAccess() }
+
+    val context = LocalContext.current
+    val notice by viewModel.notice.collectAsState()
+    LaunchedEffect(notice) {
+        notice?.let {
+            Toast.makeText(context, it, Toast.LENGTH_LONG).show()
+            viewModel.consumeNotice()
+        }
+    }
+
     val folderPickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
@@ -111,13 +126,22 @@ fun SettingsScreen(
 
     val removalTarget = folderPendingRemoval?.let(Uri::parse)
     if (removalTarget != null) {
+        // @spec LIB-DUP-003
+        val around = folders
+            .filter { it !in lostPermissionFolders && libraryTreeCoversTree(it.toString(), removalTarget.toString()) }
+            .maxByOrNull { it.toString().length }
         AlertDialog(
             onDismissRequest = { folderPendingRemoval = null },
             title = { Text("Remove folder?") },
             text = {
                 Text(
-                    "“${folderDisplayName(removalTarget)}” and its documents will be " +
-                        "removed from the search index. The files stay on your phone."
+                    if (around == null) {
+                        "“${folderDisplayName(removalTarget)}” and its documents will be " +
+                            "removed from the search index. The files stay on your phone."
+                    } else {
+                        "“${folderDisplayName(removalTarget)}” is inside “${folderDisplayName(around)}”, " +
+                            "which stays in your library. Its documents stay too, as part of that folder."
+                    }
                 )
             },
             confirmButton = {
@@ -143,9 +167,15 @@ fun SettingsScreen(
             title = { Text("Delete search index?") },
             text = {
                 Text(
-                    // @spec LIB-REC-006
-                    "All indexed content and your recently-opened history will be removed. " +
-                        "Your PDF files are not affected. You can re-index at any time from the Library."
+                    // @spec LIB-REC-006, SET-DATA-003
+                    "Deleted: the searchable text of your PDFs, your recently opened list, and " +
+                        "saved access to PDFs you opened from other apps.\n\n" +
+                        "Kept: your PDF files, folders, bookmarks and notes, the names you gave " +
+                        "documents, reading positions and recent searches.\n\n" +
+                        "Lumen builds the index again by itself while your folders stay connected. It " +
+                        "starts when you open the app, about 6 hours after its last check. To start " +
+                        "sooner, tap Index now in your library.",
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
                 )
             },
             confirmButton = {
@@ -252,15 +282,6 @@ fun SettingsScreen(
             )
             Spacer(Modifier.height(24.dp))
         }
-
-        Text(
-            text = "Lumen collects no data. No network requests. Ever.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
-        )
     }
 }
 
@@ -456,9 +477,9 @@ private fun DataCard(onDeleteIndex: () -> Unit) {
             Text("Search Index", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(6.dp))
             Text(
-                "Deletes all indexed text from your PDFs and clears your recently-opened history. " +
-                    "Your actual PDF files are not affected. " +
-                    "You can re-index any folder from the Library tab.",
+                "Deletes the searchable text of your PDFs and your recently opened list. " +
+                    "Your PDF files, bookmarks and notes stay. " +
+                    "Lumen builds the index again by itself.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -531,7 +552,7 @@ private fun IndexedFoldersCard(
                     Icon(
                         Icons.Default.Warning,
                         contentDescription = "${lostPermissionFolders.size} folders lost access",
-                        tint = Terracotta,
+                        tint = MaterialTheme.colorScheme.secondary,
                         modifier = Modifier
                             .size(18.dp)
                             .padding(end = 2.dp),
@@ -566,7 +587,7 @@ private fun IndexedFoldersCard(
                             Icon(
                                 if (lost) Icons.Default.Warning else Icons.Default.FolderOpen,
                                 contentDescription = null,
-                                tint = if (lost) Terracotta else MaterialTheme.colorScheme.onSurfaceVariant,
+                                tint = if (lost) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(18.dp),
                             )
                             Column(
@@ -584,7 +605,7 @@ private fun IndexedFoldersCard(
                                     Text(
                                         "Permission lost — remove and re-add",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = Terracotta,
+                                        color = MaterialTheme.colorScheme.secondary,
                                     )
                                 }
                             }

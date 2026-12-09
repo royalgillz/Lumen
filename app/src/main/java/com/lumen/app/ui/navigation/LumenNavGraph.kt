@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ContextWrapper
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
@@ -175,9 +176,8 @@ fun LumenNavGraph(
         if (handledSearchRequestId.value == request.id) return@LaunchedEffect
         if (!PendingSearch.isFresh(request)) return@LaunchedEffect
         handledSearchRequestId.value = request.id
-        val home = modeHomeFor(layoutMode)
-        if (currentRoute != home) {
-            navController.navigate(home) { barNavOptions(stackRoot) }
+        searchDeliveryTarget(currentRoute, layoutMode, stackRoot)?.let { home ->
+            navController.showSearchHome(home, PDF_VIEWER_ROUTE, stackRoot)
         }
     }
 
@@ -267,7 +267,7 @@ private fun LumenScaffold(
         NavHost(
             navController = navController,
             startDestination = startDestination,
-            modifier = Modifier.padding(innerPadding),
+            modifier = Modifier.padding(innerPadding).consumeWindowInsets(innerPadding),
         ) {
             composable(Screen.Onboarding.route) {
                 val onboardingVm: OnboardingViewModel = hiltViewModel()
@@ -278,6 +278,8 @@ private fun LumenScaffold(
                     val home = modeHomeFor(layoutMode)
                     navController.navigate(home) {
                         popUpTo(Screen.Onboarding.route) { inclusive = true }
+                        // singleTop so a double-tap can't stack two homes.
+                        launchSingleTop = true
                     }
                     onStackRootChange(home)
                 })
@@ -336,7 +338,7 @@ private fun LumenScaffold(
             // @spec SEARCH-EVAL-001
             if (BuildConfig.DEBUG) {
                 composable(Screen.Eval.route) {
-                    EvalScreen(onBack = { navController.popBackStack() })
+                    EvalScreen(onBack = { navController.closeScreen(Screen.Eval.route) })
                 }
             }
             composable(
@@ -363,7 +365,7 @@ private fun LumenScaffold(
                     keyword = keyword,
                     occurrence = occurrence,
                     deliveryId = deliveryId,
-                    onBack = { navController.popBackStack() },
+                    onBack = { navController.closeScreen(PDF_VIEWER_ROUTE) },
                     // A file rename changed the URI: replace this entry so the
                     // route arguments carry the new identity — rotation and
                     // process restore reopen the renamed file.

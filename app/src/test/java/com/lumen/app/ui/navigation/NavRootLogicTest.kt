@@ -44,6 +44,24 @@ class NavRootLogicTest {
         )
     }
 
+    // @spec NAV-016
+    @Test
+    fun searchDelivery_neverSkipsOnboarding() {
+        assertNull(
+            searchDeliveryTarget(Screen.Onboarding.route, NavLayoutMode.THREE_TAB, stackRoot = Screen.Onboarding.route),
+        )
+    }
+
+    // @spec SEARCH-ENTRY-008
+    @Test
+    fun searchDelivery_opensHome_unlessAlreadyThere() {
+        assertEquals(
+            Screen.Search.route,
+            searchDeliveryTarget(Screen.Settings.route, NavLayoutMode.THREE_TAB, stackRoot = Screen.Search.route),
+        )
+        assertNull(searchDeliveryTarget(Screen.Search.route, NavLayoutMode.THREE_TAB, stackRoot = Screen.Search.route))
+    }
+
     // Bar-less destinations keep their own back handling even above a stale root.
     // @spec NAV-015
     @Test

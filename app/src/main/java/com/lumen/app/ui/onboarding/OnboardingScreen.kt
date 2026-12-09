@@ -16,18 +16,21 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
@@ -38,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -53,6 +57,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import com.lumen.app.ui.common.FolderQuickPickRow
+import com.lumen.app.ui.common.quantity
 import com.lumen.app.ui.icons.FolderIcon
 import com.lumen.app.ui.icons.LumenBrandIcon
 import com.lumen.app.ui.icons.PrivacyIcon
@@ -82,13 +87,14 @@ private val pages = listOf(
     ),
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun OnboardingScreen(
     onFinished: () -> Unit,
     viewModel: OnboardingViewModel = hiltViewModel(),
 ) {
     var currentPage by rememberSaveable { mutableIntStateOf(0) }
-    val selectedFolder by viewModel.selectedFolder.collectAsState()
+    val folders by viewModel.folders.collectAsState()
     val isIndexing by viewModel.isIndexing.collectAsState()
     val indexingProgress by viewModel.indexingProgress.collectAsState()
 
@@ -99,15 +105,16 @@ fun OnboardingScreen(
     val folderPickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
-        uri?.let { viewModel.setSelectedFolder(it) }
+        uri?.let { viewModel.addFolder(it) }
     }
+
+    val pageScroll = rememberScrollState()
+    LaunchedEffect(currentPage) { pageScroll.scrollTo(0) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .statusBarsPadding()
-            .navigationBarsPadding()
             .padding(horizontal = 24.dp, vertical = 16.dp)
             .pointerInput(Unit) {
                 var drag = 0f
@@ -138,34 +145,41 @@ fun OnboardingScreen(
             )
         }
 
-        Spacer(Modifier.weight(1f))
-
-        AnimatedContent(
-            targetState = currentPage,
-            transitionSpec = {
-                if (targetState > initialState) {
-                    slideInHorizontally { it } togetherWith slideOutHorizontally { -it }
-                } else {
-                    slideInHorizontally { -it } togetherWith slideOutHorizontally { it }
-                }
-            },
-            label = "onboarding_page",
-        ) { page ->
-            PageContent(
-                pages[page],
-                currentPage = page,
-                isIndexing = isIndexing,
-                indexingProgress = indexingProgress,
-                // Quick-picks land the SAF picker at the folder; the "Pick
-                // folder" button below stays as the generic affordance.
-                // @spec LIB-QPK-001
-                onPickFolder = if (page == 1) {
-                    { uri -> folderPickerLauncher.launch(uri) }
-                } else null,
-            )
+        // Only the page scrolls: the buttons below always keep their full height.
+        // @spec NAV-023
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(pageScroll),
+            verticalArrangement = Arrangement.Center,
+        ) {
+            AnimatedContent(
+                targetState = currentPage,
+                transitionSpec = {
+                    if (targetState > initialState) {
+                        slideInHorizontally { it } togetherWith slideOutHorizontally { -it }
+                    } else {
+                        slideInHorizontally { -it } togetherWith slideOutHorizontally { it }
+                    }
+                },
+                label = "onboarding_page",
+            ) { page ->
+                PageContent(
+                    pages[page],
+                    currentPage = page,
+                    hasFolder = folders.isNotEmpty(),
+                    isIndexing = isIndexing,
+                    indexingProgress = indexingProgress,
+                    // Quick-picks land the SAF picker at the folder; the "Pick
+                    // folder" button below stays as the generic affordance.
+                    // @spec LIB-QPK-001
+                    onPickFolder = if (page == 1) {
+                        { uri -> folderPickerLauncher.launch(uri) }
+                    } else null,
+                )
+            }
         }
-
-        Spacer(Modifier.weight(1f))
 
         // Animated pill indicator
         Row(
@@ -205,18 +219,25 @@ fun OnboardingScreen(
                 }) {
                     Text("Skip", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Wraps where large text leaves no room for both buttons on one line.
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
                     if (currentPage == 1) {
                         OutlinedButton(
                             onClick = { folderPickerLauncher.launch(null) },
                             shape = RoundedCornerShape(12.dp)
                         ) {
-                            Text(if (selectedFolder == null) "Pick folder" else "Folder selected")
+                            Text(
+                                when (folders.size) {
+                                    0 -> "Pick folder"
+                                    1 -> "Folder selected"
+                                    else -> "${quantity(folders.size, "folder")} selected"
+                                }
+                            )
                         }
                     }
                     Button(
                         onClick = {
-                            if (currentPage == 1 && selectedFolder == null) {
+                            if (currentPage == 1 && folders.isEmpty()) {
                                 folderPickerLauncher.launch(null)
                             } else {
                                 currentPage++
@@ -234,15 +255,12 @@ fun OnboardingScreen(
         } else {
             Button(
                 onClick = {
-                    if (selectedFolder != null) {
-                        viewModel.addFolderAndStartIndexing()
-                    }
                     viewModel.markDone()
                     onFinished()
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp),
+                    .heightIn(min = 52.dp),
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.primary,
@@ -262,6 +280,7 @@ fun OnboardingScreen(
 private fun PageContent(
     page: OnboardingPage,
     currentPage: Int,
+    hasFolder: Boolean = false,
     isIndexing: Boolean = false,
     indexingProgress: Pair<Int, Int>? = null,
     onPickFolder: ((Uri?) -> Unit)? = null,
@@ -379,7 +398,7 @@ private fun PageContent(
                 }
                 else -> {
                     Text(
-                        text = "Indexing starts when you tap Start searching.",
+                        text = if (hasFolder) "Your folder is added." else "You can pick a folder later in Library.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

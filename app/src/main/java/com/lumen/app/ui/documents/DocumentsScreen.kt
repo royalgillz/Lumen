@@ -12,13 +12,17 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.lumen.app.data.db.entity.DocumentEntity
 import com.lumen.app.ui.library.IndexHealthCard
 import com.lumen.app.ui.library.RenameDocumentDialogHost
 import com.lumen.app.ui.library.LibraryDocumentSheetHost
 import com.lumen.app.ui.library.LibraryEmptyState
 import com.lumen.app.ui.library.LibraryViewModel
+import com.lumen.app.ui.library.savedPageOf
 import com.lumen.app.ui.library.LostAccessBanner
+import com.lumen.app.ui.library.NothingIndexedState
 import com.lumen.app.ui.library.libraryDocumentsItems
 import com.lumen.app.ui.library.sortLibrary
 import com.lumen.app.ui.search.SearchScreen
@@ -44,12 +48,14 @@ fun DocumentsScreen(
     val isContentLoaded = documentsOrNull != null && foldersOrNull != null
     val documents = documentsOrNull.orEmpty()
     val folders = foldersOrNull.orEmpty()
-    val folderStats by libraryViewModel.folderStats.collectAsState()
+    val isIndexing by libraryViewModel.isIndexing.collectAsState()
     val sortOrder by libraryViewModel.sortOrder.collectAsState()
     val bookmarkCounts by libraryViewModel.bookmarkCounts.collectAsState()
     val customTitles by libraryViewModel.customTitles.collectAsState()
     val lastPages by libraryViewModel.lastPages.collectAsState()
     val lostPermissionFolders by libraryViewModel.lostPermissionFolders.collectAsState()
+    // @spec LIB-CNT-007
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { libraryViewModel.recheckFolderAccess() }
     var gridMode by rememberSaveable { mutableStateOf(true) }
     var bookmarkedOnly by rememberSaveable { mutableStateOf(false) }
     // URI, not entity: survives rotation (rememberSaveable) and re-resolves
@@ -94,16 +100,18 @@ fun DocumentsScreen(
             if (lostPermissionFolders.isNotEmpty()) {
                 item { LostAccessBanner(folderCount = lostPermissionFolders.size) }
             }
-            item {
-                IndexHealthCard(
-                    documents = documents,
-                    folderStats = folderStats,
-                    onReindexFolder = { libraryViewModel.reindexFolder(it) },
-                    onOpenDocument = { doc -> onOpenDocument(doc.uri, doc.filename, 0) },
-                    onRetryDocument = { libraryViewModel.retryDocument(it) },
-                )
-            }
-            if (documents.isNotEmpty()) {
+            if (documents.isEmpty()) {
+                item { NothingIndexedState(isIndexing = isIndexing, onIndexNow = { libraryViewModel.indexNow() }) }
+            } else {
+                item {
+                    IndexHealthCard(
+                        documents = documents,
+                        folderStats = libraryViewModel.folderStats,
+                        onReindexFolder = { libraryViewModel.reindexFolder(it) },
+                        onOpenDocument = { doc -> onOpenDocument(doc.uri, doc.filename, savedPageOf(doc, lastPages)) },
+                        onRetryDocument = { libraryViewModel.retryDocument(it) },
+                    )
+                }
                 val visibleDocuments = sortLibrary(
                     if (bookmarkedOnly) {
                         documents.filter { (bookmarkCounts[it.uri] ?: 0) > 0 }

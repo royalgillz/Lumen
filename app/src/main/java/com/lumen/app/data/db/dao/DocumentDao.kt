@@ -101,6 +101,57 @@ interface DocumentDao {
     @Query("DELETE FROM documents WHERE id = :id")
     suspend fun delete(id: Long)
 
+    /**
+     * Moves what the user attached to one copy of a file to the copy that stays. A page
+     * bookmarked in both keeps both notes; a custom title already there stays. When the
+     * folder [newTree] has no copy yet, the row itself becomes that copy.
+     */
+    // @spec LIB-DUP-003
+    @Transaction
+    suspend fun moveUserData(oldUri: String, newUri: String, newTree: String) {
+        joinBookmarkNotes(oldUri, newUri)
+        moveBookmarks(oldUri, newUri)
+        moveTitle(oldUri, newUri)
+        keepLatestOpen(oldUri, newUri)
+        moveRowIfMissing(oldUri, newUri, newTree)
+    }
+
+    @Query("""
+        UPDATE bookmarks SET note = (
+            SELECT CASE WHEN TRIM(COALESCE(bookmarks.note, '')) = '' THEN n.note
+                        ELSE n.note || ' / ' || bookmarks.note END
+            FROM bookmarks n WHERE n.docUri = :newUri AND n.pageNumber = bookmarks.pageNumber
+        )
+        WHERE docUri = :oldUri AND EXISTS (
+            SELECT 1 FROM bookmarks n WHERE n.docUri = :newUri AND n.pageNumber = bookmarks.pageNumber
+              AND TRIM(COALESCE(n.note, '')) != '' AND n.note != COALESCE(bookmarks.note, '')
+        )
+    """)
+    suspend fun joinBookmarkNotes(oldUri: String, newUri: String)
+
+    @Query("UPDATE OR REPLACE bookmarks SET docUri = :newUri WHERE docUri = :oldUri")
+    suspend fun moveBookmarks(oldUri: String, newUri: String)
+
+    @Query("UPDATE OR IGNORE document_titles SET docUri = :newUri WHERE docUri = :oldUri")
+    suspend fun moveTitle(oldUri: String, newUri: String)
+
+    @Query(
+        "UPDATE documents SET lastOpenedAt = (SELECT MAX(d.lastOpenedAt) FROM documents d " +
+            "WHERE d.uri IN (:oldUri, :newUri)) WHERE uri = :newUri"
+    )
+    suspend fun keepLatestOpen(oldUri: String, newUri: String)
+
+    // Keeps the pages, the recognised text and the last-opened time.
+    @Query(
+        "UPDATE documents SET uri = :newUri, treeUri = :newTree WHERE uri = :oldUri " +
+            "AND ephemeralExpiresAt IS NULL AND NOT EXISTS (SELECT 1 FROM documents WHERE uri = :newUri)"
+    )
+    suspend fun moveRowIfMissing(oldUri: String, newUri: String, newTree: String)
+
+    /** Every document the user bookmarked or renamed, in the library or not. */
+    @Query("SELECT docUri FROM bookmarks UNION SELECT docUri FROM document_titles")
+    suspend fun userDataUris(): List<String>
+
     // Exact match on the owning tree — a bare prefix match over document URIs
     // also hits sibling folders whose id extends this one (Reports vs
     // Reports2). Schema-3-era rows carry treeUri = '' and are matched by URI
@@ -218,7 +269,7 @@ interface DocumentDao {
     @Query("SELECT DISTINCT treeUri FROM documents WHERE treeUri != ''")
     suspend fun distinctTreeUris(): List<String>
 
-    // Scan scope for vanished-document cleanup (IndexWorker) and the viewer's
+    // Scan scope for vanished-document cleanup (LibraryRepository) and the viewer's
     // library membership walk. Ephemeral docs belong to no tree; the explicit
     // exclusion makes the cleanup structurally unable to delete them.
     // @spec LIB-EXT-003

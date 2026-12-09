@@ -188,4 +188,12 @@ class FtsQuerySanitizerTest {
             assertEquals(query, contentTokens, filenameTokens)
         }
     }
+
+    // @spec SEARCH-QRY-012
+    @Test
+    fun wordWithSymbol_onlyItsOpenEndIsAPrefix() {
+        assertEquals("R&D", FtsQuerySanitizer.sanitize("R&D"))
+        assertEquals("C++ guide*", FtsQuerySanitizer.sanitize("C++ guide"))
+        assertEquals("foo&bar*", FtsQuerySanitizer.sanitize("foo&bar"))
+    }
 }

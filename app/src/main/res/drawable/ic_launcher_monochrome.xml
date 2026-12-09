@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themed-icon layer: the launcher tints it by shape alone, so it is the lantern's
+     outline on transparency. The group matches ic_launcher_foreground: a 512 px
+     drawing inset by 12dp. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.1640625"
+        android:scaleY="0.1640625"
+        android:translateX="12"
+        android:translateY="12">
+        <!-- Ring, stem and roof -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M256,94m-14,0a14,14 0,1 1,28 0a14,14 0,1 1,-28 0" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M250,104h12v26h-12z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M171,188C184,178 187,168 190,156C196,136 222,127 256,127C290,127 316,136 322,156C325,168 328,178 341,188Z" />
+        <!-- Glass, flame and base -->
+        <path
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="14"
+            android:pathData="M186,187V312A24,24 0,0 0,210 336H302A24,24 0,0 0,326 312V187"
+            android:fillColor="#00000000" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M256,216C272,216 282,238 282,258C282,280 270,295 256,295C242,295 230,280 230,258C230,238 240,216 256,216Z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M186,336H326A17.5,17.5 0,0 1,326 371H186A17.5,17.5 0,0 1,186 336Z" />
+        <!-- Rays -->
+        <path
+            android:strokeColor="#FFFFFFFF"
+            android:strokeLineCap="round"
+            android:strokeWidth="11"
+            android:pathData="M111,222L137,248M401,222L375,248M111,299L145,291M401,299L367,291"
+            android:fillColor="#00000000" />
+    </group>
+</vector>

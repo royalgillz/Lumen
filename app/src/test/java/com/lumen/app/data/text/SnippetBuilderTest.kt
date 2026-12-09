@@ -152,6 +152,33 @@ class SnippetBuilderTest {
         assertEquals("invoice 4471", snippet.text.substring(snippet.highlights[0]))
     }
 
+    // @spec SEARCH-SNIP-005
+    @Test
+    fun lineBreaksAndTabs_becomeSpaces_highlightStaysOnTheWord() {
+        val text = "Bill to\r\nAddress\tCity\nInvoice\nNo\n4471\nTotal"
+        val snippet = SnippetBuilder.build(text, NormalizedMatcher.findMatches(text, "4471"))
+        assertFalse(snippet.text.any { it == '\n' || it == '\r' || it == '\t' })
+        assertEquals("4471", snippet.text.substring(snippet.highlights.single()))
+    }
+
+    // @spec SEARCH-SNIP-005
+    @Test
+    fun longWordsBeforeTheMatch_areCutAtAWordStart() {
+        val text = "internationalization ".repeat(8) + "short words then needle here"
+        val snippet = SnippetBuilder.build(text, NormalizedMatcher.findMatches(text, "needle"))
+        assertEquals("…short words then needle here", snippet.text)
+        assertEquals("needle", snippet.text.substring(snippet.highlights.single()))
+    }
+
+    // @spec SEARCH-SNIP-005
+    @Test
+    fun textWithoutSpaces_isCutInsideTheLine() {
+        val text = "漢".repeat(200) + "＄needle" + "字".repeat(20)
+        val snippet = SnippetBuilder.build(text, NormalizedMatcher.findMatches(text, "needle"))
+        assertTrue(snippet.highlights.single().first <= 31)
+        assertEquals("needle", snippet.text.substring(snippet.highlights.single()))
+    }
+
     // @spec SEARCH-MATCH-004
     @Test
     fun noSpans_startOfPageWindow_noHighlights() {

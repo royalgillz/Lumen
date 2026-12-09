@@ -16,7 +16,6 @@ Lumen collects no data. Here is exactly what happens on your device:
 
 | Permission | Why |
 |---|---|
-| `READ_EXTERNAL_STORAGE` (Android 8–12 only) | To read PDF files from the folders you select |
 | `FOREGROUND_SERVICE` | To run indexing in the background with a visible notification |
 | `RECEIVE_BOOT_COMPLETED` | To restart background sync after device reboot |
 | `WAKE_LOCK` | To keep the processor awake during indexing |

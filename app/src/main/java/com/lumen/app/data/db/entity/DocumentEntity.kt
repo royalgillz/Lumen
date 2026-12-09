@@ -2,9 +2,10 @@ package com.lumen.app.data.db.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "documents")
+@Entity(tableName = "documents", indices = [Index("uri")])
 data class DocumentEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val uri: String,

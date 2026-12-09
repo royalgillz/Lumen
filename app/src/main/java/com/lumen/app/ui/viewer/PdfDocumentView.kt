@@ -26,6 +26,7 @@ import android.view.View
 import android.view.accessibility.AccessibilityManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.OverScroller
+import androidx.core.animation.doOnEnd
 import androidx.core.view.ViewCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -87,6 +88,10 @@ class PdfDocumentView @JvmOverloads constructor(
     /** True once the matrix has been positioned for the current document, so resizes
      *  preserve the user's zoom/scroll instead of snapping back to the initial page. */
     private var hasPositioned = false
+    /** The page the view was last sent to, or -1 once the reader has moved the view.
+     *  It counts as the current page meanwhile: near the end of the document, or
+     *  with short pages, position alone would name a neighbour. */
+    private var jumpTarget = -1
 
     /**
      * Device-aware cache budget. Bitmap pixels live in the native heap (API 26+),
@@ -167,6 +172,8 @@ class PdfDocumentView @JvmOverloads constructor(
     private var highlightActivePage: Int = -1
     /** Index into the active page's rects of the focused occurrence, or -1. */
     private var highlightActiveIndex: Int = -1
+    /** Rectangles of the active match: one per text line it covers. */
+    private var highlightActiveCount: Int = 1
     /** Last (page, index) auto-panned to, so map growth doesn't re-pan. */
     private var lastEnsuredActivePage: Int = -1
     private var lastEnsuredActiveIndex: Int = -1
@@ -225,6 +232,10 @@ class PdfDocumentView @JvmOverloads constructor(
     private val scroller = OverScroller(context, DecelerateInterpolator())
     private var flingJob: Runnable? = null
     private var animator: ValueAnimator? = null
+    /** Page under the viewport centre when the finger went down. */
+    private var dragStartPage = 0
+    /** True once the current touch has scaled the page. */
+    private var scaledThisTouch = false
 
     private var lastEmittedPage = -1
     private var lastEmittedZoom = -1f
@@ -257,6 +268,16 @@ class PdfDocumentView @JvmOverloads constructor(
         }
     }
 
+    /** Stop a running fling or animation where it is. */
+    // @spec VIEW-PAGE-006
+    private fun stopMotion() {
+        scroller.forceFinished(true)
+        flingJob?.let { removeCallbacks(it) }
+        flingJob = null
+        emitScrollActivity()
+        animator?.cancel()
+    }
+
     /**
      * Theme the canvas surround. The background was hardcoded dark, which clashed
      * with the light theme (and contradicted the Drive-style neutral-surround
@@ -279,14 +300,10 @@ class PdfDocumentView @JvmOverloads constructor(
         pageSizesJob?.cancel()
         pageSizesJob = null
         layers.clear()
-        flingJob?.let { removeCallbacks(it) }
-        flingJob = null
-        emitScrollActivity()
-        scroller.forceFinished(true)
-        animator?.cancel()
-        animator = null
+        stopMotion()
         matrix.reset()
         hasPositioned = false
+        jumpTarget = -1
 
         this.renderer = renderer
         linkCache.clear()
@@ -315,10 +332,11 @@ class PdfDocumentView @JvmOverloads constructor(
 
     fun setScrollHorizontal(horizontal: Boolean) {
         if (scrollHorizontal == horizontal) return
+        stopMotion()
+        val anchorPage = currentPageIndex()
         scrollHorizontal = horizontal
         if (pageSizes.isNotEmpty() && width > 0 && height > 0) {
             val zoom = currentZoom().coerceIn(ZOOM_MIN, ZOOM_MAX)
-            val anchorPage = currentPageIndex()
             relayoutPages()
             setMatrix(zoom, 0f, 0f)
             jumpToPage(anchorPage, animate = false)
@@ -326,27 +344,38 @@ class PdfDocumentView @JvmOverloads constructor(
         invalidate()
     }
 
+    /** With [allowPan] false the active occurrence is painted but the view stays put,
+     *  now and on later calls that repeat the same occurrence. */
     fun setHighlights(
         byPage: Map<Int, PageHighlightSet>,
         activePage: Int,
         activeIndex: Int = -1,
+        activeCount: Int = 1,
+        allowPan: Boolean = true,
     ) {
         highlightsByPage = byPage
         highlightActivePage = activePage
+        highlightActiveCount = activeCount
         val activeRects = byPage[activePage]?.rects.orEmpty()
         highlightActiveIndex =
             if (activeRects.isEmpty()) -1 else activeIndex.coerceIn(-1, activeRects.size - 1)
-        // Auto-pan only when the ACTIVE occurrence changes. The background count
-        // pass updates the map page by page; panning on every update would yank
-        // the viewport back to the match while the user scrolls elsewhere.
-        if (highlightActivePage != lastEnsuredActivePage ||
-            highlightActiveIndex != lastEnsuredActiveIndex
-        ) {
-            lastEnsuredActivePage = highlightActivePage
-            lastEnsuredActiveIndex = highlightActiveIndex
-            ensureActiveHighlightVisible()
-        }
+        // Until the document has its position, positionInitially decides on the pan.
+        if (hasPositioned || !allowPan) panToNewActiveHighlight(allowPan)
         invalidate()
+    }
+
+    /**
+     * Auto-pan only when the ACTIVE occurrence changes. The background count
+     * pass updates the map page by page; panning on every update would yank
+     * the viewport back to the match while the user scrolls elsewhere.
+     */
+    private fun panToNewActiveHighlight(allowPan: Boolean) {
+        if (highlightActivePage == lastEnsuredActivePage &&
+            highlightActiveIndex == lastEnsuredActiveIndex
+        ) return
+        lastEnsuredActivePage = highlightActivePage
+        lastEnsuredActiveIndex = highlightActiveIndex
+        if (allowPan) ensureActiveHighlightVisible()
     }
 
     fun clearHighlight() {
@@ -362,9 +391,9 @@ class PdfDocumentView @JvmOverloads constructor(
     /**
      * Pan (never zoom) so the active occurrence is brought into the viewport when
      * it is currently off-screen — mirrors the browser Ctrl+F "scroll to current
-     * match" behaviour. Stays on the same page, so it never re-triggers a page
-     * change / highlight reload.
+     * match" behaviour.
      */
+    // @spec VIEW-PAGE-002
     private fun ensureActiveHighlightVisible() {
         val idx = highlightActiveIndex
         val activeSet = highlightsByPage[highlightActivePage] ?: return
@@ -372,6 +401,10 @@ class PdfDocumentView @JvmOverloads constructor(
         if (highlightActivePage !in 0 until pageCount) return
         if (pageSizes.isEmpty() || width == 0 || height == 0) return
         val pageSize = pageSizes.getOrNull(highlightActivePage) ?: return
+        // Judge visibility from where the jump to the match page ends, not from mid-way.
+        // A zoom that ends may start the settle on a page, hence the loop.
+        while (animator?.isRunning == true) animator?.end()
+        stopMotion()
         val docRect = docRectForPage(highlightActivePage, pageSize)
         val sx = if (activeSet.pageWidthPts > 0f) pageSize.width / activeSet.pageWidthPts else 1f
         val sy = if (activeSet.pageHeightPts > 0f) pageSize.height / activeSet.pageHeightPts else 1f
@@ -386,13 +419,15 @@ class PdfDocumentView @JvmOverloads constructor(
         val fullyVisible = tmpRect.top >= 0f && tmpRect.bottom <= height &&
             tmpRect.left >= 0f && tmpRect.right <= width
         if (fullyVisible) return
-        animator?.cancel()
         val dx = width / 2f - tmpRect.centerX()
         val dy = height / 2f - tmpRect.centerY()
         matrix.postTranslate(dx, dy)
         clampMatrix()
+        jumpTarget = highlightActivePage
+        maybeEmitPageChange()
     }
 
+    // @spec VIEW-PAGE-001, VIEW-PAGE-003
     fun jumpToPage(index: Int, animate: Boolean = true) {
         if (index !in 0 until pageCount) return
         // Page navigation clears the selection; the same-page settle of the
@@ -403,6 +438,9 @@ class PdfDocumentView @JvmOverloads constructor(
             pendingInitialPage = index
             return
         }
+        stopMotion()
+        jumpTarget = index
+        maybeEmitPageChange()
         val offset = pageOffsets[index]
         val zoom = currentZoom()
         val targetTx: Float
@@ -413,9 +451,12 @@ class PdfDocumentView @JvmOverloads constructor(
             targetTx = -(offset * fitScale * zoom) + max(0f, (width - scaledPageW) / 2f)
             targetTy = clampedTy(zoom, currentTy())
         } else {
-            val pageWidth = pageSizes[index].width
-            val scaledPageW = pageWidth * fitScale * zoom
-            targetTx = max(0f, (width - scaledPageW) / 2f) - 0f
+            // Keep the reader's sideways position, moved only as far as it takes for
+            // the page to fill the screen, or to be wholly on it when narrower.
+            val docRect = docRectForPage(index, pageSizes[index])
+            val leftAligned = -docRect.left * fitScale * zoom
+            val rightAligned = width - docRect.right * fitScale * zoom
+            targetTx = currentTx().coerceIn(min(leftAligned, rightAligned), max(leftAligned, rightAligned))
             targetTy = -(offset * fitScale * zoom)
         }
         if (animate) {
@@ -424,7 +465,6 @@ class PdfDocumentView @JvmOverloads constructor(
             setMatrix(zoom, targetTx, targetTy)
             clampMatrix()
             invalidate()
-            maybeEmitPageChange()
         }
     }
 
@@ -440,7 +480,30 @@ class PdfDocumentView @JvmOverloads constructor(
         animateZoom(1f, width / 2f, height / 2f)
     }
 
+    /**
+     * The page the view was last sent to or, once the reader has moved the view, the
+     * first page whose middle is on screen. A page too tall for that counts while it
+     * holds the viewport centre. At the end of the document it is the last page.
+     * Horizontal pages settle centred, so there the centre always decides.
+     */
+    // @spec VIEW-PAGE-001
     fun currentPageIndex(): Int {
+        if (jumpTarget >= 0) return jumpTarget
+        var page = centerPageIndex()
+        if (scrollHorizontal) return page
+        if (isAtEnd()) return pageCount - 1
+        val top = -currentTy() / (fitScale * currentZoom())
+        while (page > 0 && pageOffsets[page - 1] + pageSizes[page - 1].height / 2f >= top) page--
+        return page
+    }
+
+    /** Vertical mode: a document longer than the screen is scrolled to its very end. */
+    private fun isAtEnd(viewHeight: Int = height): Boolean {
+        val endTy = viewHeight - docContentHeight * fitScale * currentZoom()
+        return endTy < -1f && currentTy() <= endTy + 1f
+    }
+
+    private fun centerPageIndex(): Int {
         if (pageOffsets.isEmpty()) return 0
         val zoom = currentZoom()
         val centerDocCoord = if (scrollHorizontal) {
@@ -473,17 +536,16 @@ class PdfDocumentView @JvmOverloads constructor(
         if (!hasPositioned) {
             // First real layout: open at the requested page, zoom 1.
             relayoutPages()
-            setMatrix(zoom = 1f, tx = 0f, ty = 0f)
-            clampMatrix()
-            jumpToPage(pendingInitialPage, animate = false)
-            hasPositioned = true
+            positionInitially()
         } else {
             // Later resizes (e.g. the toolbar auto-hiding) must NOT reset the user's
             // zoom — preserve the zoom and keep the same doc point centred.
             val zoom = currentZoom().coerceIn(ZOOM_MIN, ZOOM_MAX)
             val center = viewportCenterDoc()
+            // A reader at the end stays there, or the toolbar would undo the last page.
+            val atEnd = !scrollHorizontal && jumpTarget < 0 && isAtEnd(oldh)
             relayoutPages()
-            restoreView(zoom, center[0], center[1])
+            restoreView(zoom, center[0], if (atEnd) docContentHeight else center[1])
             invalidate()
             maybeEmitPageChange()
         }
@@ -498,14 +560,11 @@ class PdfDocumentView @JvmOverloads constructor(
         super.onDetachedFromWindow()
         actionMode?.finish()
         runCatching { context.unregisterComponentCallbacks(memoryCallbacks) }
-        flingJob?.let { removeCallbacks(it) }
-        flingJob = null
-        emitScrollActivity()
+        stopMotion()
         announcePageRunnable?.let { removeCallbacks(it) }
         announcePageRunnable = null
         removeCallbacks(hideScrollbarRunnable)
         scrollbarAnimator?.cancel()
-        animator?.cancel()
         scope.cancel()
         layers.clear()
     }
@@ -526,6 +585,10 @@ class PdfDocumentView @JvmOverloads constructor(
                 }
                 level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> layers.trimTo(layerWindow)
             }
+            trimDecodeStore(
+                empty = level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                    level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+            )
             invalidate()
         }
 
@@ -535,11 +598,32 @@ class PdfDocumentView @JvmOverloads constructor(
         @Deprecated("Required by ComponentCallbacks")
         override fun onLowMemory() {
             layers.trimTo(layerWindow)
+            trimDecodeStore(empty = true)
             invalidate()
         }
     }
 
+    /** MuPDF keeps up to 256 MB of decoded images and fonts in native memory. */
+    // @spec VIEW-RENDER-008
+    private fun trimDecodeStore(empty: Boolean) {
+        scope.launch(Dispatchers.IO) {
+            if (empty) com.artifex.mupdf.fitz.Context.emptyStore()
+            else com.artifex.mupdf.fitz.Context.shrinkStore(50)
+        }
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            val interrupted = animator?.isRunning == true
+            stopMotion()
+            if (interrupted) {
+                jumpTarget = -1
+                maybeEmitPageChange()
+            }
+            dragStartPage = centerPageIndex()
+            scaledThisTouch = false
+            gestureDetector.setIsLongpressEnabled(true)
+        }
         // Selection handles claim the touch before any pan/scroll gesture can;
         // a drag starting off a handle behaves exactly as without a selection.
         // @spec VIEW-SEL-004
@@ -552,8 +636,6 @@ class PdfDocumentView @JvmOverloads constructor(
             handled = gestureDetector.onTouchEvent(event) || handled
         }
         if (event.action == MotionEvent.ACTION_DOWN) {
-            scroller.forceFinished(true)
-            animator?.cancel()
             // A short document's pages may never leave the window, so a touch also
             // earns failed renders another try.
             // @spec VIEW-RENDER-007
@@ -579,6 +661,8 @@ class PdfDocumentView @JvmOverloads constructor(
         if (!scrollHorizontal) return
         if (pageCount == 0 || pageOffsets.isEmpty()) return
         if (currentZoom() > SNAP_ZOOM_MAX) return
+        // A plain tap leaves a settled page alone.
+        if (jumpTarget >= 0) return
         jumpToPage(currentPageIndex(), animate = true)
     }
 
@@ -590,8 +674,6 @@ class PdfDocumentView @JvmOverloads constructor(
                     emitScrollActivity()
                     thumbGrabOffsetY = event.y - thumbTopPx()
                     parent?.requestDisallowInterceptTouchEvent(true)
-                    scroller.forceFinished(true)
-                    animator?.cancel()
                     removeCallbacks(hideScrollbarRunnable)
                     fadeScrollbar(true)
                     invalidate()
@@ -702,7 +784,7 @@ class PdfDocumentView @JvmOverloads constructor(
                 docPageRect.top + rect.bottom * sy,
             )
             matrix.mapRect(tmpRect)
-            if (isActivePage && i == highlightActiveIndex) {
+            if (isActivePage && highlightActiveIndex >= 0 && i - highlightActiveIndex in 0 until highlightActiveCount) {
                 canvas.drawRect(tmpRect, highlightActivePaint)
                 canvas.drawRect(tmpRect, highlightActiveStroke)
             } else {
@@ -720,17 +802,29 @@ class PdfDocumentView @JvmOverloads constructor(
         // sizes against the new document's pageCount — onDraw and jumpToPage
         // would index past the shorter list.
         if (this@PdfDocumentView.renderer !== renderer) return
+        showPages(sizes)
+    }
+
+    internal fun showPages(sizes: List<SizeF>) {
         pageSizes = sizes
+        pageCount = sizes.size
         relayoutPages()
         // The view may not have been laid out yet — onSizeChanged will position once
         // we have a real width/height.
-        if (width > 0 && height > 0 && !hasPositioned) {
-            setMatrix(zoom = 1f, tx = 0f, ty = 0f)
-            clampMatrix()
-            jumpToPage(pendingInitialPage, animate = false)
-            hasPositioned = true
-        }
+        if (width > 0 && height > 0 && !hasPositioned) positionInitially()
         invalidate()
+    }
+
+    /** Open at the requested page, zoom 1, and at the tapped match when there is one. */
+    // @spec VIEW-PAGE-002, VIEW-PAGE-004
+    private fun positionInitially() {
+        setMatrix(zoom = 1f, tx = 0f, ty = 0f)
+        clampMatrix()
+        // The file may have fewer pages now than when the page was saved.
+        jumpToPage(pendingInitialPage.coerceIn(0, pageCount - 1), animate = false)
+        hasPositioned = true
+        // After rotation or a restore the reader may have left the match's page.
+        panToNewActiveHighlight(allowPan = highlightActivePage == jumpTarget)
     }
 
     private fun relayoutPages() {
@@ -905,7 +999,9 @@ class PdfDocumentView @JvmOverloads constructor(
         val docPixH = docContentHeight * scale
         if (docPixH <= height) return 0f
         val ideal = height * (height / docPixH)
-        return ideal.coerceIn(THUMB_MIN_H_DP * density, height * 0.9f)
+        // A split-screen window can be shorter than the minimum thumb.
+        val maxH = height * 0.9f
+        return ideal.coerceIn(min(THUMB_MIN_H_DP * density, maxH), maxH)
     }
 
     private fun thumbTopPx(): Float {
@@ -936,6 +1032,7 @@ class PdfDocumentView @JvmOverloads constructor(
         if (range <= 0f) return
         val targetTy = -(progress.coerceIn(0f, 1f) * range)
         val curTy = matrixValues[Matrix.MTRANS_Y]
+        jumpTarget = -1
         matrix.postTranslate(0f, targetTy - curTy)
         clampMatrix()
         invalidate()
@@ -988,7 +1085,7 @@ class PdfDocumentView @JvmOverloads constructor(
             val bubbleH = (bubbleTextPaint.descent() - bubbleTextPaint.ascent()) + padV * 2
             val bubbleRight = left - 8f * density
             val bubbleLeft = bubbleRight - bubbleW
-            val bubbleTop = (top + h / 2f - bubbleH / 2f).coerceIn(0f, height - bubbleH)
+            val bubbleTop = (top + h / 2f - bubbleH / 2f).coerceIn(0f, max(0f, height - bubbleH))
             canvas.drawRoundRect(
                 bubbleLeft, bubbleTop, bubbleRight, bubbleTop + bubbleH,
                 bubbleH / 2f, bubbleH / 2f, bubblePaint,
@@ -1001,6 +1098,12 @@ class PdfDocumentView @JvmOverloads constructor(
     // ── Gestures ──────────────────────────────────────────────────────────────
 
     private inner class ScaleListener : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+            scaledThisTouch = true
+            jumpTarget = -1
+            return true
+        }
+
         override fun onScale(detector: ScaleGestureDetector): Boolean {
             val factor = detector.scaleFactor
             val current = currentZoom()
@@ -1023,11 +1126,7 @@ class PdfDocumentView @JvmOverloads constructor(
     }
 
     private inner class GestureListener : GestureDetector.SimpleOnGestureListener() {
-        override fun onDown(e: MotionEvent): Boolean {
-            scroller.forceFinished(true)
-            animator?.cancel()
-            return true
-        }
+        override fun onDown(e: MotionEvent): Boolean = true
 
         override fun onLongPress(e: MotionEvent) {
             handleLongPressSelection(e.x, e.y)
@@ -1039,6 +1138,7 @@ class PdfDocumentView @JvmOverloads constructor(
             distanceX: Float,
             distanceY: Float,
         ): Boolean {
+            jumpTarget = -1
             matrix.postTranslate(-distanceX, -distanceY)
             clampMatrix()
             invalidate()
@@ -1059,7 +1159,19 @@ class PdfDocumentView @JvmOverloads constructor(
             return true
         }
 
+        // Runs before the detector arms the long press of this touch: a held second
+        // tap is a zoom, not a text selection.
+        // @spec VIEW-ZOOM-001
         override fun onDoubleTap(e: MotionEvent): Boolean {
+            gestureDetector.setIsLongpressEnabled(false)
+            return true
+        }
+
+        // On release, not on the second press: until then the touch may still turn
+        // into the double-tap-and-drag zoom of ScaleGestureDetector.
+        // @spec VIEW-ZOOM-001
+        override fun onDoubleTapEvent(e: MotionEvent): Boolean {
+            if (e.actionMasked != MotionEvent.ACTION_UP || scaledThisTouch) return true
             val cur = currentZoom()
             val target = when {
                 cur < ZOOM_MID - 0.05f -> ZOOM_MID
@@ -1167,8 +1279,6 @@ class PdfDocumentView @JvmOverloads constructor(
                 val hit = hitTestHandle(event.x, event.y) ?: return false
                 draggingSelectionStart = hit
                 parent?.requestDisallowInterceptTouchEvent(true)
-                scroller.forceFinished(true)
-                animator?.cancel()
                 // The floating menu would sit over the drag; re-anchored on release.
                 finishActionModeKeepingSelection()
                 return true
@@ -1452,17 +1562,31 @@ class PdfDocumentView @JvmOverloads constructor(
         }
     }
 
+    /** The next page in the direction of a fling from where the drag left the view, and
+     *  at most one page from where the drag began. */
+    private fun pageAfterFling(forward: Boolean): Int {
+        val center = (-currentTx() + width / 2f) / (fitScale * currentZoom())
+        fun middle(page: Int) = pageOffsets[page] + pageSizes[page].width / 2f
+        val next = if (forward) {
+            pageOffsets.indices.firstOrNull { middle(it) > center } ?: (pageCount - 1)
+        } else {
+            pageOffsets.indices.lastOrNull { middle(it) < center } ?: 0
+        }
+        return next.coerceIn(dragStartPage - 1, dragStartPage + 1)
+    }
+
     private fun startFling(velocityX: Float, velocityY: Float) {
+        if (pageOffsets.isEmpty()) return
         // Horizontal mode at fit zoom behaves as a pager: a decisive fling turns
         // exactly one page; anything gentler settles on the nearest page.
+        // @spec VIEW-PAGE-005
         if (scrollHorizontal && currentZoom() <= SNAP_ZOOM_MAX) {
-            val cur = currentPageIndex()
-            val dir = when {
-                velocityX < -PAGE_FLING_VELOCITY -> 1
-                velocityX > PAGE_FLING_VELOCITY -> -1
-                else -> 0
+            val target = if (abs(velocityX) > PAGE_FLING_VELOCITY_DP * density) {
+                pageAfterFling(forward = velocityX < 0f)
+            } else {
+                currentPageIndex()
             }
-            jumpToPage((cur + dir).coerceIn(0, pageCount - 1), animate = true)
+            jumpToPage(target, animate = true)
             return
         }
         matrix.getValues(matrixValues)
@@ -1501,10 +1625,11 @@ class PdfDocumentView @JvmOverloads constructor(
     }
 
     private fun animateZoom(targetZoom: Float, focusX: Float, focusY: Float) {
-        animator?.cancel()
+        stopMotion()
         val startScale = (currentZoom() * fitScale)
         val endScale = (targetZoom * fitScale)
         if (abs(startScale - endScale) < 1e-3f) return
+        jumpTarget = -1
         animator = ValueAnimator.ofFloat(startScale, endScale).apply {
             duration = 220
             interpolator = DecelerateInterpolator()
@@ -1517,14 +1642,17 @@ class PdfDocumentView @JvmOverloads constructor(
                 clampMatrix()
                 invalidate()
                 maybeEmitZoomChange()
+                maybeEmitPageChange()
                 actionMode?.invalidateContentRect()
             }
+            // Back at a whole page: settle on one. A cancelled zoom ends here too, but
+            // the touch or jump that cancelled it decides where the view goes.
+            doOnEnd { if (animatedFraction == 1f) maybeSnapHorizontal() }
             start()
         }
     }
 
     private fun animateMatrixTo(targetZoom: Float, targetTx: Float, targetTy: Float) {
-        animator?.cancel()
         matrix.getValues(matrixValues)
         val startScale = matrixValues[Matrix.MSCALE_X]
         val endScale = fitScale * targetZoom
@@ -1544,7 +1672,6 @@ class PdfDocumentView @JvmOverloads constructor(
                 clampMatrix()
                 invalidate()
                 maybeEmitZoomChange()
-                maybeEmitPageChange()
             }
             start()
         }
@@ -1671,7 +1798,7 @@ class PdfDocumentView @JvmOverloads constructor(
 
         // Horizontal page snapping
         private const val SNAP_ZOOM_MAX = 1.05f
-        private const val PAGE_FLING_VELOCITY = 800f
+        private const val PAGE_FLING_VELOCITY_DP = 400f
 
         /** Debounce for the screen-reader page announcement. */
         private const val PAGE_ANNOUNCE_DEBOUNCE_MS = 600L

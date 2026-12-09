@@ -25,6 +25,7 @@ class SafRepository @Inject constructor(
     companion object {
         private val KEY_FOLDER_URIS = stringSetPreferencesKey("saf_folder_uris")
         private val KEY_ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
+        private val KEY_NOTIFICATIONS_ASKED = booleanPreferencesKey("notifications_asked")
         private val KEY_SEARCH_HISTORY = stringPreferencesKey("search_history")
         private val KEY_VIEWER_LAST_PAGES = stringSetPreferencesKey("viewer_last_pages")
         private val KEY_VIEWER_SCROLL_HORIZONTAL = booleanPreferencesKey("viewer_scroll_horizontal")
@@ -44,6 +45,14 @@ class SafRepository @Inject constructor(
 
     suspend fun markOnboardingDone() {
         dataStore.edit { it[KEY_ONBOARDING_DONE] = true }
+    }
+
+    /** Whether Android's notification question has already been shown. */
+    // @spec NAV-019
+    val notificationsAsked: Flow<Boolean> = dataStore.data.map { it[KEY_NOTIFICATIONS_ASKED] == true }
+
+    suspend fun markNotificationsAsked() {
+        dataStore.edit { it[KEY_NOTIFICATIONS_ASKED] = true }
     }
 
     val folderUris: Flow<Set<Uri>> = dataStore.data.map { prefs ->
@@ -446,6 +455,20 @@ internal fun libraryTreeCoversDoc(treeUri: String, docUri: String): Boolean {
     if (treeAuthority != DocumentLocations.authorityOf(docUri)) return false
     val treeId = DocumentLocations.treeDocumentIdOf(treeUri) ?: return false
     val docId = DocumentLocations.documentIdOf(docUri) ?: return false
-    if (treeId.endsWith(":")) return docId.length > treeId.length && docId.startsWith(treeId)
-    return docId.startsWith("$treeId/")
+    return isInside(docId, treeId)
 }
+
+/** Whether the folder at [otherTreeUri] lies inside the folder at [treeUri]; a folder is
+ *  not inside itself. Providers whose ids are not paths cannot be compared. */
+// @spec LIB-DUP-001
+internal fun libraryTreeCoversTree(treeUri: String, otherTreeUri: String): Boolean {
+    val treeAuthority = DocumentLocations.authorityOf(treeUri) ?: return false
+    if (treeAuthority != DocumentLocations.authorityOf(otherTreeUri)) return false
+    val treeId = DocumentLocations.treeDocumentIdOf(treeUri) ?: return false
+    val otherId = DocumentLocations.treeDocumentIdOf(otherTreeUri) ?: return false
+    return isInside(otherId, treeId)
+}
+
+private fun isInside(docId: String, treeId: String): Boolean =
+    if (treeId.endsWith(":")) docId.length > treeId.length && docId.startsWith(treeId)
+    else docId.startsWith("$treeId/")

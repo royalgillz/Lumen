@@ -2,8 +2,10 @@ package com.lumen.app.data.fs
 
 import android.content.Context
 import android.net.Uri
+import android.os.Environment
 import android.provider.DocumentsContract
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -26,13 +28,16 @@ class PdfScanner @Inject constructor(
     /** Recursively walks a SAF document tree and returns all PDF files found.
      *  A folder deleted from disk scans as empty (its index rows must empty out
      *  too); a provider that cannot enumerate a *live* tree aborts instead.
+     *  Folders in [skip] are left out: they are library folders of their own.
      *  @throws ScanFailedException when any directory cannot be enumerated
      *  while the tree root still exists — never returns a partial listing. */
-    fun scanTree(treeUri: Uri): List<PdfFile> {
+    // @spec LIB-DUP-002
+    fun scanTree(treeUri: Uri, skip: Collection<Uri> = emptyList()): List<PdfFile> {
+        val skipIds = skip.map { DocumentsContract.getTreeDocumentId(it) }.toSet()
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
         val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
         return try {
-            collectPdfs(treeUri, rootDocUri)
+            collectPdfs(treeUri, rootDocUri, skipIds)
         } catch (e: ScanFailedException) {
             // Distinguish "folder deleted" from "provider unavailable": only a
             // verifiably-gone root may report empty (letting vanished-document
@@ -42,17 +47,18 @@ class PdfScanner @Inject constructor(
         }
     }
 
-    /** True unless the tree's root document is verifiably gone. A null cursor
-     *  or an unexpected error is inconclusive (counts as existing, so the scan
-     *  aborts upstream); only a no-row result or FileNotFoundException proves
-     *  deletion. */
+    /** True unless the tree's root document is verifiably gone: a no-row result, a
+     *  FileNotFoundException, or a null cursor for a folder missing from internal
+     *  storage. Anything else is inconclusive (counts as existing, so the scan
+     *  aborts upstream). */
+    // @spec LIB-IDX-014
     private fun rootExists(rootDocUri: Uri): Boolean {
         return try {
             val cursor = context.contentResolver.query(
                 rootDocUri,
                 arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
                 null, null, null,
-            ) ?: return true
+            ) ?: return !missingFromInternalStorage(rootDocUri)
             cursor.use { it.moveToFirst() }
         } catch (_: java.io.FileNotFoundException) {
             false
@@ -61,7 +67,21 @@ class PdfScanner @Inject constructor(
         }
     }
 
-    private fun collectPdfs(treeUri: Uri, parentDocUri: Uri): List<PdfFile> {
+    // Android answers null for a deleted folder just as for an unavailable provider. Only
+    // internal storage settles which it is: an SD card or USB drive may be unplugged.
+    private fun missingFromInternalStorage(rootDocUri: Uri): Boolean {
+        if (rootDocUri.authority != ExternalAccessOffers.EXTERNAL_STORAGE_AUTHORITY) return false
+        val id = DocumentsContract.getDocumentId(rootDocUri)
+        val volume = when (id.substringBefore(':')) {
+            "primary" -> Environment.getExternalStorageDirectory()
+            "home" -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+            else -> return false
+        }
+        return Environment.getExternalStorageState() == Environment.MEDIA_MOUNTED &&
+            volume.isDirectory && !File(volume, id.substringAfter(':')).exists()
+    }
+
+    private fun collectPdfs(treeUri: Uri, parentDocUri: Uri, skipIds: Set<String>): List<PdfFile> {
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
             treeUri,
             DocumentsContract.getDocumentId(parentDocUri)
@@ -101,7 +121,7 @@ class PdfScanner @Inject constructor(
 
                 when {
                     mime == DocumentsContract.Document.MIME_TYPE_DIR ->
-                        results += collectPdfs(treeUri, docUri)
+                        if (docId !in skipIds) results += collectPdfs(treeUri, docUri, skipIds)
 
                     mime == "application/pdf" || name.endsWith(".pdf", ignoreCase = true) ->
                         results += PdfFile(docUri, name, modified, size)

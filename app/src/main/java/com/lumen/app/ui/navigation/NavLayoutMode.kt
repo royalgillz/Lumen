@@ -1,5 +1,6 @@
 package com.lumen.app.ui.navigation
 
+import androidx.navigation.NavController
 import androidx.navigation.NavOptionsBuilder
 
 /** The bottom-bar layout choice. THREE_TAB is the default: an update relocates
@@ -51,6 +52,27 @@ fun backGuardTarget(currentRoute: String?, layout: NavLayoutMode, stackRoot: Str
     if (stackRoot == home) return null
     if (currentRoute == null || currentRoute !in tabRoutesFor(layout)) return null
     return home
+}
+
+/** The route a launcher search delivery must navigate to, or null when it must
+ *  not navigate: the home is already showing, or onboarding is still the root. */
+// @spec NAV-016, SEARCH-ENTRY-008
+fun searchDeliveryTarget(currentRoute: String?, layout: NavLayoutMode, stackRoot: String): String? =
+    modeHomeFor(layout).takeIf { it != currentRoute && stackRoot != Screen.Onboarding.route }
+
+/** Leaves the screen at [route]. Does nothing when it is already gone: a leaving
+ *  screen stays tappable during its fade, and a plain pop would take the root. */
+// @spec NAV-017
+fun NavController.closeScreen(route: String) {
+    popBackStack(route, inclusive = true)
+}
+
+/** Shows [home] for a launcher search. An open viewer closes first: [barNavOptions]
+ *  would save it under the home it sits on and restore it right back. */
+// @spec SEARCH-ENTRY-008
+fun NavController.showSearchHome(home: String, viewerRoute: String, stackRoot: String) {
+    closeScreen(viewerRoute)
+    if (currentDestination?.route != home) navigate(home) { barNavOptions(stackRoot) }
 }
 
 /**

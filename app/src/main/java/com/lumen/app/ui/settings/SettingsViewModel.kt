@@ -16,6 +16,7 @@ import com.lumen.app.data.repository.LibraryRepository
 import com.lumen.app.di.ApplicationScope
 import com.lumen.app.domain.model.ExternalOpensGate
 import com.lumen.app.domain.model.ScorerVariant
+import com.lumen.app.ui.library.alreadyIncludedMessage
 import com.lumen.app.ui.navigation.NavLayoutMode
 import com.lumen.app.ui.theme.ThemeMode
 import com.lumen.app.domain.usecase.AddFolderUseCase
@@ -24,13 +25,13 @@ import com.lumen.app.worker.IndexWorker
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -81,12 +82,17 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch { safRepository.saveNavLayout(layout.name) }
     }
 
-    // flowOn: hasPermissionFor hits the content resolver's persisted-permission
-    // list — keep that off the main thread the stateIn collector runs on.
-    val lostPermissionFolders: StateFlow<Set<Uri>> = libraryRepository.folders
-        .map { uris -> uris.filter { !libraryRepository.hasPermissionFor(it) }.toSet() }
-        .flowOn(Dispatchers.IO)
+    val lostPermissionFolders: StateFlow<Set<Uri>> = libraryRepository.lostPermissionFolders
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+
+    fun recheckFolderAccess() = libraryRepository.recheckFolderAccess()
+
+    private val _notice = MutableStateFlow<String?>(null)
+    val notice: StateFlow<String?> = _notice.asStateFlow()
+
+    fun consumeNotice() {
+        _notice.value = null
+    }
 
     // A privacy wipe: index rows AND recently-opened traces go — no lingering
     // access, no leftover names. Application scope (the removeFolder pattern):
@@ -150,7 +156,9 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun addFolder(treeUri: Uri) {
-        viewModelScope.launch { addFolderUseCase(treeUri) }
+        viewModelScope.launch {
+            addFolderUseCase(treeUri)?.let { _notice.value = alreadyIncludedMessage(treeUri, it) }
+        }
     }
 
     /** Application scope: the removal (which releases the SAF permission) must

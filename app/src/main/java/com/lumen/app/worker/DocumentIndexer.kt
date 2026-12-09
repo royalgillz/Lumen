@@ -51,7 +51,8 @@ class DocumentIndexer internal constructor(
     private val pageDao = database.pageDao()
     private val pageTextDao = database.pageTextDao()
 
-    /** Throws when the file cannot be opened right now; everything saved so far is kept. */
+    /** Throws when the file cannot be opened right now; unfinished work saved so far is kept.
+     *  An indexed document loses its text first, so check that it opens. */
     suspend fun index(file: PdfFile, treeUri: String, redoBefore: Long = 0L, ephemeralExpiresAt: Long? = null) {
         val uri = file.uri.toString()
         val existing = documentDao.getByUri(uri)

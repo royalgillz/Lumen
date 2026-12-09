@@ -114,6 +114,18 @@ class LibraryTreeCoversTest {
         )
     }
 
+    // @spec LIB-DUP-001
+    @Test
+    fun treeCoversTree_onlyFoldersInsideIt() {
+        val reports = "content://$extAuthority/tree/primary%3ADocs%2FReports"
+        assertTrue(libraryTreeCoversTree(docsTree, reports))
+        assertTrue(libraryTreeCoversTree(volumeRootTree, docsTree))
+        assertFalse("not the other way round", libraryTreeCoversTree(reports, docsTree))
+        assertFalse("not itself", libraryTreeCoversTree(docsTree, docsTree))
+        assertFalse("not a sibling", libraryTreeCoversTree(docsTree, "${docsTree}2"))
+        assertFalse(libraryTreeCoversTree(docsTree, "content://com.other.provider/tree/primary%3ADocs%2FReports"))
+    }
+
     // @spec LIB-EXT-012
     @Test
     fun anyLibraryTreeCovers_isAnyOverTheFolderSet() {

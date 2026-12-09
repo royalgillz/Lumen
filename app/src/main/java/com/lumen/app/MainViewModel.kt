@@ -1,5 +1,6 @@
 package com.lumen.app
 
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lumen.app.data.db.dao.DocumentDao
@@ -8,6 +9,7 @@ import com.lumen.app.data.db.dao.PageTextDao
 import com.lumen.app.data.fs.SafRepository
 import com.lumen.app.domain.model.DocumentTitles
 import com.lumen.app.domain.model.ExternalOpensGate
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.withLock
@@ -16,8 +18,10 @@ import com.lumen.app.ui.navigation.NavLayoutMode
 import com.lumen.app.ui.navigation.startDestinationFor
 import com.lumen.app.ui.theme.ThemeMode
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -53,6 +57,24 @@ class MainViewModel @Inject constructor(
             NavConfig(startDestinationFor(done, layout), layout)
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
+    /** True from the first library folder on, until Android's notification question has been asked. */
+    // @spec NAV-019
+    val shouldAskForNotifications: Flow<Boolean> =
+        combine(safRepository.folderUris, safRepository.notificationsAsked) { folders, asked ->
+            folders.isNotEmpty() && !asked
+        }.distinctUntilChanged()
+
+    fun onNotificationsAsked() {
+        viewModelScope.launch(logFailure) { safRepository.markNotificationsAsked() }
+    }
+
+    // A full disk or a damaged row must not end the app at every start. Only the
+    // class is logged: a message can quote document contents.
+    // @spec NAV-021
+    private val logFailure = CoroutineExceptionHandler { _, e ->
+        Log.w("MainViewModel", "Startup work failed: ${e.javaClass.simpleName}")
+    }
+
     init {
         // Ephemeral TTL sweep: externally-opened documents indexed under the
         // rolling 7-day window (LIB-EXT-004) purge here once per app start,
@@ -68,7 +90,8 @@ class MainViewModel @Inject constructor(
         // row references — undiscoverable by every release path, against
         // LIB-REC-007's promise. Sweep at startup: a persisted doc grant with
         // neither an external_opens row nor a documents row is released.
-        // Gated like every grant operation.
+        // Gated like every grant operation. A PDF being opened right now has no
+        // row yet either, so grants taken since the app started are skipped.
         // @spec LIB-EXT-020
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
@@ -76,7 +99,9 @@ class MainViewModel @Inject constructor(
                     safRepository.persistedDocGrantUris().forEach { uri ->
                         val referenced = externalOpenDao.getByUri(uri) != null ||
                             documentDao.getByUri(uri) != null
-                        if (!referenced) safRepository.releasePersistedRead(uri)
+                        if (!referenced) synchronized(grantsTakenThisProcess) {
+                            if (uri !in grantsTakenThisProcess) safRepository.releasePersistedRead(uri)
+                        }
                     }
                 }
             }
@@ -89,7 +114,7 @@ class MainViewModel @Inject constructor(
         // indexing recomputes from fresher data (metadata included), and a
         // title it lands after this work list was taken is never overwritten.
         // @spec LIB-TTL-008, LIB-TTL-013
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + logFailure) {
             documentDao.docsNeedingTitles().forEach { doc ->
                 // One unreadable row must not end the loop, or the app, at every start.
                 try {
@@ -105,12 +130,16 @@ class MainViewModel @Inject constructor(
                 }
             }
         }
+    }
 
-        // Re-enqueue indexing for all saved folders at most once per 6 hours.
-        // IndexWorker skips files whose lastModified hasn't changed, so this
-        // only does real work when new or modified PDFs are present.
-        // KEEP policy means an already-running index is never interrupted.
-        viewModelScope.launch {
+    // Re-enqueue indexing for all saved folders at most once per 6 hours.
+    // IndexWorker skips files whose lastModified hasn't changed, so this
+    // only does real work when new or modified PDFs are present.
+    // KEEP policy means an already-running index is never interrupted.
+    // Called at every activity start: the activity can outlive the 6 hours.
+    // @spec NAV-024
+    fun rescanIfDue() {
+        viewModelScope.launch(logFailure) {
             val lastRescan = safRepository.lastAutoRescanAt.first()
             if (System.currentTimeMillis() - lastRescan > AUTO_RESCAN_INTERVAL_MS) {
                 indexLibraryUseCase()
@@ -120,11 +149,16 @@ class MainViewModel @Inject constructor(
     }
 
     /** Persistable read grant for an external VIEW-intent PDF, when offered. */
-    // @spec LIB-REC-004
+    // @spec LIB-REC-004, LIB-EXT-020
     fun takePersistableReadIfOffered(uri: android.net.Uri, intentFlags: Int) =
-        safRepository.takePersistableReadIfOffered(uri, intentFlags)
+        synchronized(grantsTakenThisProcess) {
+            grantsTakenThisProcess += uri.toString()
+            safRepository.takePersistableReadIfOffered(uri, intentFlags)
+        }
 
     private companion object {
+        // Process-wide: every new activity in the process starts another sweep.
+        val grantsTakenThisProcess = mutableSetOf<String>()
         const val AUTO_RESCAN_INTERVAL_MS = 6 * 60 * 60 * 1000L
     }
 }

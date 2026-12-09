@@ -24,11 +24,14 @@ import com.lumen.app.data.fs.PdfFile
 import com.lumen.app.data.fs.PdfScanner
 import com.lumen.app.data.fs.caseRenameTempTarget
 import com.lumen.app.data.ocr.OcrBusyException
+import com.lumen.app.data.repository.LibraryRepository
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import java.io.FileNotFoundException
 import java.util.concurrent.TimeUnit
 
 @HiltWorker
@@ -38,9 +41,22 @@ class IndexWorker @AssistedInject constructor(
     private val pdfScanner: PdfScanner,
     private val documentIndexer: DocumentIndexer,
     private val documentDao: DocumentDao,
+    private val libraryRepository: LibraryRepository,
 ) : CoroutineWorker(context, workerParams) {
 
-    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+    override suspend fun doWork(): Result = try {
+        runPass()
+    } catch (e: CancellationException) {
+        // Stopped because its folder was removed: a document this pass was just writing
+        // may have missed the deletion.
+        // @spec LIB-IDX-015
+        inputData.getString(KEY_FOLDER_URI)?.let { folder ->
+            withContext(NonCancellable) { libraryRepository.dropIfRemoved(folder) }
+        }
+        throw e
+    }
+
+    private suspend fun runPass(): Result = withContext(Dispatchers.IO) {
         // Single-document ephemeral mode: an external VIEW-intent doc whose
         // grant persists gets indexed alone, under a rolling TTL. No folder is
         // involved, so none of the folder machinery below may run.
@@ -52,13 +68,15 @@ class IndexWorker @AssistedInject constructor(
         val folderUri = inputData.getString(KEY_FOLDER_URI)
             ?.let { Uri.parse(it) }
             ?: return@withContext Result.failure()
-        val redoBefore = inputData.getLong(KEY_REDO_BEFORE, 0L)
+        val redoRequestedAt = inputData.getLong(KEY_REDO_BEFORE, 0L)
+        val redoOnly = inputData.getString(KEY_REDO_ONLY_URI)
+        fun redoBefore(uri: String) = if (redoOnly == null || redoOnly == uri) redoRequestedAt else 0L
         // A re-index also gives failed documents another chance, but only once per
         // request: a file that kills the app must not get one on every restart.
         // @spec LIB-IDX-010
-        if (redoBefore > 0 && runAttemptCount == 0) {
+        if (redoRequestedAt > 0 && runAttemptCount == 0) {
             documentDao.getByTreeUri(folderUri.toString())
-                .filter { it.status == DocumentEntity.STATUS_ERROR }
+                .filter { it.status == DocumentEntity.STATUS_ERROR && redoBefore(it.uri) > 0 }
                 .forEach { documentDao.requestReindex(it.id) }
         }
 
@@ -70,8 +88,10 @@ class IndexWorker @AssistedInject constructor(
 
         if (!showProgress("Scanning for PDFs…")) return@withContext Result.retry()
 
+        // @spec LIB-DUP-002
+        val nested = libraryRepository.foldersInside(folderUri)
         val scanned = try {
-            pdfScanner.scanTree(folderUri)
+            pdfScanner.scanTree(folderUri, skip = nested)
         } catch (e: Exception) {
             return@withContext Result.failure()
         }
@@ -81,19 +101,19 @@ class IndexWorker @AssistedInject constructor(
 
         // Before the reading, so that files deleted from the phone leave the index
         // even when a long pass is stopped.
-        removeVanishedDocuments(folderUri, pdfs.map { it.uri.toString() }.toSet())
+        libraryRepository.removeVanishedDocuments(folderUri, pdfs.map { it.uri.toString() }.toSet(), nested)
 
         val rows = documentDao.getByTreeUri(folderUri.toString()).associateBy { it.uri }
         // Whatever the app died on goes last, so it cannot hold up the other files.
         val todo = pdfs
-            .filter { needsIndexing(rows[it.uri.toString()], it, redoBefore) }
+            .filter { needsIndexing(rows[it.uri.toString()], it, redoBefore(it.uri.toString())) }
             .sortedBy { (rows[it.uri.toString()]?.indexAttempts ?: 0) > 0 }
 
         todo.forEachIndexed { index, pdf ->
             val position = pdfs.size - todo.size + index
             setProgress(workDataOf(KEY_PROGRESS to position, KEY_TOTAL to pdfs.size))
             if (!showProgress("${position + 1} / ${pdfs.size}: ${pdf.filename}")) return@withContext Result.retry()
-            if (!indexOne(pdf, treeUri = folderUri.toString(), redoBefore = redoBefore)) {
+            if (!indexOne(pdf, treeUri = folderUri.toString(), redoBefore = redoBefore(pdf.uri.toString()))) {
                 return@withContext Result.retry()
             }
         }
@@ -101,7 +121,7 @@ class IndexWorker @AssistedInject constructor(
         Result.success()
     }
 
-    /** Indexes one file; a failure marks that file and the pass goes on. False when
+    /** Indexes one file; a failure marks that file, unless it is indexed, and the pass goes on. False when
      *  text recognition has stopped responding, so the whole pass must wait. */
     // @spec LIB-IDX-007, LIB-IDX-008
     private suspend fun indexOne(
@@ -110,7 +130,13 @@ class IndexWorker @AssistedInject constructor(
         redoBefore: Long = 0L,
         ephemeralExpiresAt: Long? = null,
     ): Boolean {
+        val uri = pdf.uri.toString()
         val failure = try {
+            // Reading an indexed file again first drops its stored text, so it must open.
+            if (documentDao.getByUri(uri)?.status == DocumentEntity.STATUS_INDEXED) {
+                context.contentResolver.openFileDescriptor(pdf.uri, "r")?.close()
+                    ?: throw FileNotFoundException()
+            }
             documentIndexer.index(pdf, treeUri, redoBefore, ephemeralExpiresAt)
             return true
         } catch (e: CancellationException) {
@@ -120,7 +146,8 @@ class IndexWorker @AssistedInject constructor(
             e
         }
         val busy = failure is OcrBusyException
-        documentDao.getByUri(pdf.uri.toString())?.let {
+        // Still indexed: it could not be opened, so it keeps what it has.
+        documentDao.getByUri(uri)?.takeIf { it.status != DocumentEntity.STATUS_INDEXED }?.let {
             documentDao.updateStatus(it.id, if (busy) DocumentEntity.STATUS_PENDING else DocumentEntity.STATUS_ERROR)
         }
         return !busy
@@ -171,17 +198,6 @@ class IndexWorker @AssistedInject constructor(
         }.getOrDefault(pdf)
     }
 
-    // Drop documents whose files no longer exist in the folder; the FK cascade
-    // cleans up pages/page_text rows. Structurally unable to touch ephemeral
-    // docs: idUrisByTreeUri filters `ephemeralExpiresAt IS NULL` (and ephemeral
-    // rows carry treeUri = '' besides) — only the TTL purge may delete them.
-    // @spec LIB-EXT-003
-    private suspend fun removeVanishedDocuments(folderUri: Uri, seen: Set<String>) {
-        documentDao.idUrisByTreeUri(folderUri.toString()).forEach { row ->
-            if (row.uri !in seen) documentDao.delete(row.id)
-        }
-    }
-
     /**
      * Ephemeral mode: index exactly one externally-opened document under a
      * rolling 7-day TTL. treeUri stays the '' sentinel so no folder-scoped
@@ -215,7 +231,12 @@ class IndexWorker @AssistedInject constructor(
         // DAO — a permanent row cannot be stamped.
         // @spec LIB-EXT-004, LIB-EXT-014
         if (existing != null) documentDao.setEphemeralExpiry(uriStr, expiresAt)
-        val done = indexOne(pdf, treeUri = "", ephemeralExpiresAt = expiresAt)
+        val done = indexOne(
+            pdf,
+            treeUri = "",
+            redoBefore = inputData.getLong(KEY_REDO_BEFORE, 0L),
+            ephemeralExpiresAt = expiresAt,
+        )
         // Rolling TTL: this pass exists because the document was just opened,
         // so whatever row survives it (fresh, merged, or skip-because-unchanged)
         // gets the full window. The DAO's ephemeral-only condition keeps a
@@ -302,6 +323,8 @@ class IndexWorker @AssistedInject constructor(
         const val KEY_TOTAL = "total"
         /** When a re-index was asked for; documents finished before it are read again. */
         const val KEY_REDO_BEFORE = "redo_before"
+        /** Limits [KEY_REDO_BEFORE] to one document of the folder. */
+        const val KEY_REDO_ONLY_URI = "redo_only_uri"
         /** Presence switches the worker into single-document ephemeral mode. */
         const val KEY_EXTERNAL_DOC_URI = "external_doc_uri"
         /** Fallback filename when the provider won't answer a name query. */
@@ -320,12 +343,17 @@ class IndexWorker @AssistedInject constructor(
         // Linear backoff: the default doubles, and an index interrupted a dozen times
         // would sit still for hours while the app says "Indexing…".
         // @spec LIB-IDX-012
-        fun buildRequest(folderUri: Uri, force: Boolean = false): OneTimeWorkRequest =
+        fun buildRequest(
+            folderUri: Uri,
+            force: Boolean = false,
+            onlyDocUri: String? = null,
+        ): OneTimeWorkRequest =
             OneTimeWorkRequestBuilder<IndexWorker>()
                 .setInputData(
                     workDataOf(
                         KEY_FOLDER_URI to folderUri.toString(),
                         KEY_REDO_BEFORE to if (force) System.currentTimeMillis() else 0L,
+                        KEY_REDO_ONLY_URI to onlyDocUri,
                     )
                 )
                 .addTag(TAG)
@@ -335,12 +363,17 @@ class IndexWorker @AssistedInject constructor(
         /** Single-document ephemeral request. Carries the shared [TAG] so the
          *  existing cancel-all-index-work and gating paths see it too. */
         // @spec LIB-EXT-014
-        fun buildExternalRequest(docUri: Uri, displayName: String? = null): OneTimeWorkRequest =
+        fun buildExternalRequest(
+            docUri: Uri,
+            displayName: String? = null,
+            force: Boolean = false,
+        ): OneTimeWorkRequest =
             OneTimeWorkRequestBuilder<IndexWorker>()
                 .setInputData(
                     workDataOf(
                         KEY_EXTERNAL_DOC_URI to docUri.toString(),
                         KEY_EXTERNAL_DISPLAY_NAME to displayName,
+                        KEY_REDO_BEFORE to if (force) System.currentTimeMillis() else 0L,
                     )
                 )
                 .addTag(TAG)

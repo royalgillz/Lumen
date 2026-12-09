@@ -30,7 +30,7 @@ import com.lumen.app.data.text.TextNormalizer
         DocumentTitleEntity::class,
         ExternalOpenEntity::class,
     ],
-    version = 15,
+    version = 16,
     exportSchema = true
 )
 abstract class LumenDatabase : RoomDatabase() {
@@ -211,6 +211,15 @@ abstract class LumenDatabase : RoomDatabase() {
                     "UPDATE pages SET ocrState = 1 WHERE docId IN (SELECT id FROM documents " +
                         "WHERE status = 'pending')"
                 )
+            }
+        }
+
+        // The index serves the lookup every scanned file and opened document makes; not
+        // unique, because older libraries may hold the same uri twice.
+        // @spec LIB-IDX-017
+        val MIGRATION_15_16 = object : Migration(15, 16) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("CREATE INDEX IF NOT EXISTS `index_documents_uri` ON `documents` (`uri`)")
             }
         }
 

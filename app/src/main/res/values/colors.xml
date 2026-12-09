@@ -9,7 +9,8 @@
     <color name="white">#FFFFFFFF</color>
 
     <!-- Brand tokens for non-Compose surfaces (widget, shortcut icon) —
-         mirror ui/theme/Color.kt: ForestGreen / WarmWhite. -->
+         mirror ui/theme/Color.kt: ForestGreen / WarmWhite / DeepForestBg. -->
     <color name="lumen_forest_green">#FF2A4D3A</color>
     <color name="lumen_warm_white">#FFFAFAF7</color>
+    <color name="lumen_deep_forest_bg">#FF0F1411</color>
 </resources>

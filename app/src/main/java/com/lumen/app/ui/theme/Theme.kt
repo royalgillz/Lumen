@@ -1,6 +1,8 @@
 package com.lumen.app.ui.theme
 
-import android.app.Activity
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.MaterialTheme
@@ -8,10 +10,9 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.platform.LocalView
-import androidx.core.view.WindowCompat
 
 // Internal (not private) so unit tests can pin the selection-container tones.
 internal val LightColorScheme = lightColorScheme(
@@ -87,6 +88,10 @@ internal val DarkColorScheme = darkColorScheme(
 // @spec SET-APPEAR-003
 val LocalLumenDarkTheme = staticCompositionLocalOf { false }
 
+// The strip behind the system buttons: androidx.activity's own defaults, which it keeps private.
+private const val LIGHT_BUTTON_SCRIM = 0xE6FFFFFF.toInt()
+private const val DARK_BUTTON_SCRIM = 0x801B1B1B.toInt()
+
 @Composable
 fun LumenTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
@@ -96,9 +101,16 @@ fun LumenTheme(
 
     val view = LocalView.current
     if (!view.isInEditMode) {
-        SideEffect {
-            val window = (view.context as Activity).window
-            WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = !darkTheme
+        // @spec SET-APPEAR-008
+        DisposableEffect(view, darkTheme) {
+            (view.context as ComponentActivity).enableEdgeToEdge(
+                statusBarStyle = SystemBarStyle.auto(
+                    android.graphics.Color.TRANSPARENT,
+                    android.graphics.Color.TRANSPARENT,
+                ) { darkTheme },
+                navigationBarStyle = SystemBarStyle.auto(LIGHT_BUTTON_SCRIM, DARK_BUTTON_SCRIM) { darkTheme },
+            )
+            onDispose {}
         }
     }
 

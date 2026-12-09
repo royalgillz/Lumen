@@ -321,6 +321,7 @@ class MuPdfPageRenderer private constructor(
      * and waiting for the mutex on the caller would block the main thread
      * behind a long render.
      */
+    // @spec VIEW-RENDER-008
     override fun close() {
         if (!closeStarted.compareAndSet(false, true)) return
         closed = true
@@ -329,6 +330,9 @@ class MuPdfPageRenderer private constructor(
                 runCatching { doc.destroy() }
                 runCatching { stream.close() }
             }
+            // Nothing trims MuPDF's native cache of decoded pages (up to 256 MB) once
+            // the viewer is gone.
+            runCatching { com.artifex.mupdf.fitz.Context.emptyStore() }
         }
     }
 

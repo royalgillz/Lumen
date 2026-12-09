@@ -144,6 +144,32 @@ class NormalizedMatcherTest {
         assertEquals(listOf("paid", "invoice 4471"), spans.map { text.substring(it) })
     }
 
+    // @spec SEARCH-QRY-012
+    @Test
+    fun wordWithSymbol_oneLetterPartsMatchOnlyWholeWords() {
+        assertEquals(listOf("C"), spansAsText("cat and C++ code", "C++"))
+        assertEquals(listOf("C"), spansAsText("a C# class", "c#"))
+        assertEquals(listOf("R", "D"), spansAsText("a rat dug up R&D", "R&D"))
+        // Punctuation the index deletes is still skipped when looking for the word's end.
+        assertEquals(emptyList<String>(), spansAsText("the C-3 form", "C++"))
+        assertEquals(listOf("C"), spansAsText("written in C, mostly", "C++"))
+    }
+
+    // @spec SEARCH-QRY-012
+    @Test
+    fun wordWithSymbol_onlyItsLastPartExtends() {
+        // Mirrors FTS4, where the "*" of "file_na*" touches only the last part.
+        assertEquals(listOf("file", "na"), spansAsText("files: file_name", "file_na"))
+        // A plain one-letter word keeps the prefix semantics of "a*".
+        assertEquals(listOf("a", "bc"), spansAsText("and bcd", "a bc"))
+    }
+
+    // @spec SEARCH-QRY-012
+    @Test
+    fun tokensOf_eachWordMatchesAloneAsItDoesInTheQuery() {
+        assertEquals(listOf("C++", "F1", "visa"), NormalizedMatcher.tokensOf("C++ \"F-1 visa\" &"))
+    }
+
     // @spec SEARCH-NOTE-001
     @Test
     fun matchesAllPhrases_requiresEveryPhrase() {

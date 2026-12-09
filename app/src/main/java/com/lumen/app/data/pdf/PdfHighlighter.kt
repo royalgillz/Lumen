@@ -18,10 +18,15 @@ class PdfHighlighter @Inject constructor(
 
     data class PageHighlights(
         val pageIndex: Int,
-        val rects: List<RectF>,
+        /** One entry per match; a match that wraps has one rect per line. */
+        val occurrences: List<List<RectF>>,
         val pageWidthPts: Float,
         val pageHeightPts: Float,
-    )
+    ) {
+        /** Where [occurrence] starts in the flattened rects, or -1 when there is none. */
+        fun firstRectOf(occurrence: Int): Int =
+            if (occurrence in occurrences.indices) occurrences.take(occurrence).sumOf { it.size } else -1
+    }
 
     /**
      * Compute highlight rectangles for [keyword] on [pageIndex] of the PDF at [uri].
@@ -67,8 +72,8 @@ class PdfHighlighter @Inject constructor(
             val stext = runCatching { page.toStructuredText("preserve-whitespace") }.getOrNull()
                 ?: return PageHighlights(pageIndex, emptyList(), pageWidthPts, pageHeightPts)
             try {
-                val rects = extractKeywordRects(stext, keyword, bounds.x0, bounds.y0)
-                PageHighlights(pageIndex, rects, pageWidthPts, pageHeightPts)
+                val occurrences = extractOccurrences(stext, keyword, bounds.x0, bounds.y0)
+                PageHighlights(pageIndex, occurrences, pageWidthPts, pageHeightPts)
             } finally {
                 runCatching { stext.destroy() }
             }
@@ -97,12 +102,12 @@ class PdfHighlighter @Inject constructor(
      * (surrogate pairs) by recording one quad per UTF-16 code unit produced.
      */
     // @spec VIEW-MATCH-001, VIEW-MATCH-004
-    private fun extractKeywordRects(
+    private fun extractOccurrences(
         stext: StructuredText,
         keyword: String,
         offsetX: Float,
         offsetY: Float,
-    ): List<RectF> {
+    ): List<List<RectF>> {
         val buffer = StringBuilder()
         val quads = ArrayList<Quad>(256)
 
@@ -139,20 +144,39 @@ class PdfHighlighter @Inject constructor(
         // Reading order; longest-first at equal starts so containment is caught
         // by a single max-end sweep.
         val ordered = matches.sortedWith(compareBy({ it.first }, { -it.last }))
-        val rects = ArrayList<RectF>(ordered.size)
+        val occurrences = ArrayList<List<RectF>>(ordered.size)
         var maxEnd = -1
         for (m in ordered) {
             if (m.last <= maxEnd) continue
             maxEnd = m.last
-            rects.add(unionRect(quads, m.first, m.last, offsetX, offsetY))
+            occurrences.add(lineRects(haystack, quads, m, offsetX, offsetY))
+        }
+        return occurrences
+    }
+
+    /** One rect per line that [match] touches; lines are separated by '\n' in [text]. */
+    internal fun lineRects(
+        text: String,
+        quads: List<Quad>,
+        match: IntRange,
+        offsetX: Float,
+        offsetY: Float,
+    ): List<RectF> {
+        val rects = ArrayList<RectF>(1)
+        var start = match.first
+        while (start <= match.last) {
+            val end = text.indexOf('\n', start).let { if (it < 0 || it > match.last) match.last + 1 else it }
+            // Spaces at a line's end carry quads too, and a blank line has nothing else.
+            val glyphs = (start until end).filterNot { text[it].isWhitespace() }
+            if (glyphs.isNotEmpty()) rects.add(unionRect(quads, glyphs, offsetX, offsetY))
+            start = end + 1
         }
         return rects
     }
 
     private fun unionRect(
         quads: List<Quad>,
-        start: Int,
-        endInclusive: Int,
+        glyphs: List<Int>,
         offsetX: Float,
         offsetY: Float,
     ): RectF {
@@ -160,9 +184,8 @@ class PdfHighlighter @Inject constructor(
         var minY = Float.POSITIVE_INFINITY
         var maxX = Float.NEGATIVE_INFINITY
         var maxY = Float.NEGATIVE_INFINITY
-        for (i in start..endInclusive) {
+        for (i in glyphs) {
             val q = quads[i]
-            if (q === SENTINEL_QUAD) continue
             val xs = floatArrayOf(q.ul_x, q.ur_x, q.ll_x, q.lr_x)
             val ys = floatArrayOf(q.ul_y, q.ur_y, q.ll_y, q.lr_y)
             for (x in xs) { if (x < minX) minX = x; if (x > maxX) maxX = x }
@@ -179,8 +202,7 @@ class PdfHighlighter @Inject constructor(
     }
 
     private companion object {
-        // Marker Quad inserted between lines so index alignment is preserved
-        // without contributing to keyword-spanning rect unions.
+        // Marker Quad inserted between lines so index alignment is preserved.
         val SENTINEL_QUAD = Quad(
             0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f,
         )

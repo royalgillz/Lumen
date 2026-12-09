@@ -5,6 +5,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.ln
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -102,7 +103,7 @@ class SearchRankingTest {
     @Test
     fun `CURRENT variant scores by raw hit total`() {
         val stats = SearchRanking.parse(blob(1, 1, 100, 50, 40, 7, 70, 10))!!
-        assertEquals(7.0, SearchRanking.score(stats, 0, ScorerVariant.CURRENT), 0.0)
+        assertEquals(7.0, SearchRanking.score(stats, 0.0, ScorerVariant.CURRENT), 0.0)
     }
 
     // @spec SEARCH-RANK-001
@@ -111,26 +112,57 @@ class SearchRankingTest {
         val stats = SearchRanking.parse(blob(1, 1, 100, 50, 40, 2, 20, 10))!!
         assertEquals(
             SearchRanking.bm25(stats),
-            SearchRanking.score(stats, 0, ScorerVariant.BM25),
+            SearchRanking.score(stats, 0.0, ScorerVariant.BM25),
             1e-9,
         )
     }
 
     // @spec SEARCH-RANK-006
     @Test
-    fun `name boost adds 20 per matching phrase under every variant`() {
+    fun `name boost is added unchanged under every variant`() {
         val stats = SearchRanking.parse(blob(1, 1, 100, 50, 40, 2, 20, 10))!!
         for (variant in ScorerVariant.entries) {
-            val base = SearchRanking.score(stats, 0, variant)
-            assertEquals(base + 40.0, SearchRanking.score(stats, 2, variant), 1e-9)
+            val base = SearchRanking.score(stats, 0.0, variant)
+            assertEquals(base + 12.5, SearchRanking.score(stats, 12.5, variant), 1e-9)
         }
+    }
+
+    // @spec SEARCH-RANK-006
+    @Test
+    fun `name boost shrinks with how common the phrase is`() {
+        // n=1000: phrase0 on one page, phrase1 on 100, phrase2 on 600.
+        val stats = SearchRanking.parse(blob(3, 1, 1000, 50, 40, 1, 1, 1, 1, 100, 100, 1, 900, 600))!!
+        assertEquals(20.0, SearchRanking.nameBoost(stats, 0..0), 0.0)
+        assertEquals(5 * ln(900.5 / 100.5), SearchRanking.nameBoost(stats, 1..1), 1e-9)
+        assertEquals(0.0, SearchRanking.nameBoost(stats, 2..2), 0.0)
+        // A word with a symbol in it is several phrases: the rarest one decides.
+        assertEquals(20.0, SearchRanking.nameBoost(stats, 0..2), 0.0)
+        // Nothing FTS could match, and a row whose stats could not be read.
+        assertEquals(0.0, SearchRanking.nameBoost(stats, 0 until 0), 0.0)
+        assertEquals(20.0, SearchRanking.nameBoost(null, 0..0), 0.0)
+    }
+
+    // @spec SEARCH-RANK-006
+    @Test
+    fun `name boost needs the start of a word and all of a short one`() {
+        fun boosts(name: String, vararg phrase: String) = SearchRanking.boostsName(listOf(name), phrase.toList())
+        assertFalse(boosts("professional ethics", "of"))
+        assertFalse(boosts("office rent", "of"))
+        assertTrue(boosts("cost of goods", "of"))
+        assertTrue(boosts("form_f1", "f1"))
+        assertFalse(boosts("form f10", "f1"))
+        assertTrue(boosts("invoices 2026", "invoice"))
+        assertFalse(boosts("reinvoice", "invoice"))
+        // The first place that fails must not hide a later one that passes.
+        assertTrue(boosts("proof of address", "of"))
+        assertTrue(boosts("paid invoice 4471", "invoice", "4471"))
     }
 
     // @spec SEARCH-RANK-004
     @Test
     fun `null stats score zero but keep the row rankable`() {
-        assertEquals(0.0, SearchRanking.score(null, 0, ScorerVariant.BM25), 0.0)
-        assertEquals(20.0, SearchRanking.score(null, 1, ScorerVariant.BM25), 0.0)
+        assertEquals(0.0, SearchRanking.score(null, 0.0, ScorerVariant.BM25), 0.0)
+        assertEquals(20.0, SearchRanking.score(null, 20.0, ScorerVariant.BM25), 0.0)
     }
 
     // ── tie-break ordering ───────────────────────────────────────────────────

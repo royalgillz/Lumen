@@ -158,7 +158,7 @@ class EphemeralDocumentDaoTest {
             minIndexedAt = 0L,
             limit = 10,
         )
-        assertEquals(listOf("boarding-pass.pdf"), hits.map { it.filename })
+        assertEquals(listOf(ephId), hits.map { it.docId })
 
         // An active folder filter naturally excludes them (they have no folder).
         assertTrue(db.documentDao().indexedFilenameRows(1, listOf(tree), 0L).isEmpty())
@@ -210,7 +210,7 @@ class EphemeralDocumentDaoTest {
         assertNotNull(db.documentDao().getByUri("$tree/document/primary%3ADocs%2Flib.pdf"))
         // Index rows cascade: the dead doc no longer matches, the live one does.
         val hits = db.pageTextDao().searchPages("content", 0, emptyList(), 0, 0L, 10)
-        assertEquals(listOf("live.pdf"), hits.map { it.filename })
+        assertEquals(listOf(liveId), hits.map { it.docId })
     }
 
     // Bookmarks are URI-keyed user data with no FK into documents — the TTL

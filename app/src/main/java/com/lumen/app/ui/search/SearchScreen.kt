@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -41,10 +42,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentCopy
@@ -100,6 +103,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -115,15 +119,16 @@ import com.lumen.app.domain.model.SearchFilters
 import com.lumen.app.domain.model.SearchResult
 import com.lumen.app.domain.model.SortOrder
 import com.lumen.app.ui.common.PdfThumbnail
+import com.lumen.app.ui.common.continueReadingLabel
 import com.lumen.app.ui.common.folderDisplayName
 import com.lumen.app.ui.common.lastPageFor
 import com.lumen.app.ui.common.quantity
-import com.lumen.app.ui.common.readingProgressLabel
 import com.lumen.app.ui.icons.LumenBrandIcon
 import com.lumen.app.ui.library.LibraryDocumentSheetHost
 import com.lumen.app.ui.library.LibraryViewModel
+import com.lumen.app.ui.library.NothingIndexedState
+import com.lumen.app.ui.library.savedPageOf
 import com.lumen.app.ui.theme.AmberAccent
-import com.lumen.app.ui.theme.Terracotta
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -270,6 +275,9 @@ fun SearchScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
+            // The window is edge to edge, so the keyboard does not shrink it.
+            // @spec SEARCH-UI-017
+            .imePadding()
     ) {
         SearchHeader(
             query = query,
@@ -340,7 +348,8 @@ fun SearchScreen(
                     recentDocuments = recentDocuments,
                     expiredKeepFile = expiredKeepFile,
                     onSelectRecentSearch = { viewModel.query.value = it },
-                    onOpenRecent = { uri, name -> onResultClick(uri, 0, name, "", 0) },
+                    // @spec SEARCH-UI-015
+                    onOpenRecent = { uri, name, page -> onResultClick(uri, page, name, "", 0) },
                     // @spec SEARCH-UI-014
                     onOpenExternalRecent = { uri, name, persisted ->
                         viewModel.onExternalRecentTap(uri, name, persisted)
@@ -356,6 +365,9 @@ fun SearchScreen(
                     customTitles = customTitles,
                     lastPages = lastPages,
                     showNoIndexPrompt = showNoIndexPrompt,
+                    hasFolders = availableFolders.isNotEmpty(),
+                    isIndexing = isIndexing,
+                    onIndexNow = { libraryViewModel.indexNow() },
                     extraContent = extraIdleContent,
                 )
                 searchFailed -> SearchErrorState()
@@ -485,7 +497,7 @@ private fun SearchHeader(
                     .background(MaterialTheme.colorScheme.surfaceVariant)
                     .border(
                         width = if (activeFilterCount > 0) 1.dp else 0.dp,
-                        color = if (activeFilterCount > 0) Terracotta.copy(alpha = 0.55f) else Color.Transparent,
+                        color = if (activeFilterCount > 0) MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f) else Color.Transparent,
                         shape = RoundedCornerShape(12.dp),
                     )
                     .clickable(onClick = onFilterClick),
@@ -494,7 +506,7 @@ private fun SearchHeader(
                 Icon(
                     Icons.Default.FilterList,
                     contentDescription = "Filters",
-                    tint = if (activeFilterCount > 0) Terracotta
+                    tint = if (activeFilterCount > 0) MaterialTheme.colorScheme.secondary
                            else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(20.dp),
                 )
@@ -502,7 +514,7 @@ private fun SearchHeader(
                     Box(
                         modifier = Modifier
                             .size(14.dp)
-                            .background(Terracotta, CircleShape)
+                            .background(MaterialTheme.colorScheme.secondary, CircleShape)
                             .align(Alignment.TopEnd)
                             .padding(end = 2.dp, top = 2.dp),
                         contentAlignment = Alignment.Center,
@@ -510,7 +522,8 @@ private fun SearchHeader(
                         Text(
                             text = activeFilterCount.toString(),
                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp),
-                            color = Color.White,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSecondary,
                         )
                     }
                 }
@@ -741,7 +754,7 @@ private fun ResultList(
         if (isTruncated) {
             item(key = "truncated-footer") {
                 Text(
-                    text = "Showing first 200 results, try a more specific query",
+                    text = "Showing first ${results.size} results, try a more specific query",
                     style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.sp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
@@ -809,7 +822,7 @@ private fun DocumentGroupHeader(
                         // @spec LIB-TTL-003
                         text = first.filename,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.outline,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.MiddleEllipsis,
                     )
@@ -819,7 +832,7 @@ private fun DocumentGroupHeader(
                     Text(
                         text = first.folderName,
                         style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.sp),
-                        color = MaterialTheme.colorScheme.outline,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -832,10 +845,11 @@ private fun DocumentGroupHeader(
                     Text(
                         text = matchesLabel,
                         style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.SemiBold,
-                        color = Terracotta,
+                        color = MaterialTheme.colorScheme.secondary,
                         modifier = Modifier
-                            .background(Terracotta.copy(alpha = 0.12f), RoundedCornerShape(4.dp))
+                            .background(MaterialTheme.colorScheme.secondary.copy(alpha = 0.12f), RoundedCornerShape(4.dp))
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                     if (group.pages.any { it.isOcr }) {
@@ -911,9 +925,9 @@ private fun PageMatchRow(
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.SemiBold,
-                        color = Terracotta,
+                        color = MaterialTheme.colorScheme.secondary,
                         modifier = Modifier
-                            .background(Terracotta.copy(alpha = 0.12f), RoundedCornerShape(4.dp))
+                            .background(MaterialTheme.colorScheme.secondary.copy(alpha = 0.12f), RoundedCornerShape(4.dp))
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                     // The snippet is the user's own bookmark note, not page text.
@@ -925,7 +939,7 @@ private fun PageMatchRow(
                         text = buildHighlightedSnippet(
                             snippet = result.snippet,
                             highlights = result.snippetHighlights,
-                            highlightColor = AmberAccent.copy(alpha = 0.18f),
+                            highlightColor = AmberAccent.copy(alpha = 0.35f),
                             highlightTextColor = MaterialTheme.colorScheme.onBackground,
                         ),
                         style = MaterialTheme.typography.bodySmall,
@@ -1082,10 +1096,10 @@ fun ResultRow(
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.SemiBold,
-                            color = Terracotta,
+                            color = MaterialTheme.colorScheme.secondary,
                             modifier = Modifier
                                 .padding(start = 8.dp)
-                                .background(Terracotta.copy(alpha = 0.12f), RoundedCornerShape(4.dp))
+                                .background(MaterialTheme.colorScheme.secondary.copy(alpha = 0.12f), RoundedCornerShape(4.dp))
                                 .padding(horizontal = 6.dp, vertical = 2.dp),
                         )
                     }
@@ -1099,7 +1113,7 @@ fun ResultRow(
                             buildHighlightedSnippet(
                                 snippet = result.snippet,
                                 highlights = result.snippetHighlights,
-                                highlightColor = AmberAccent.copy(alpha = 0.18f),
+                                highlightColor = AmberAccent.copy(alpha = 0.35f),
                                 highlightTextColor = MaterialTheme.colorScheme.onBackground,
                             )
                         },
@@ -1115,7 +1129,7 @@ fun ResultRow(
                         Text(
                             text = result.folderName,
                             style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.sp),
-                            color = MaterialTheme.colorScheme.outline,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -1239,6 +1253,7 @@ private fun SearchFilterSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -1411,7 +1426,7 @@ private fun SearchEmptyState(
     recentDocuments: List<RecentDocument>,
     expiredKeepFile: Map<String, Boolean>,
     onSelectRecentSearch: (String) -> Unit,
-    onOpenRecent: (uri: String, filename: String) -> Unit,
+    onOpenRecent: (uri: String, filename: String, page: Int) -> Unit,
     // Live external rows route through the readability probe (SEARCH-UI-014).
     onOpenExternalRecent: (docUri: String, displayName: String, persisted: Boolean) -> Unit,
     onKeepAccessRequest: (docUri: String) -> Unit,
@@ -1420,6 +1435,9 @@ private fun SearchEmptyState(
     customTitles: Map<String, String> = emptyMap(),
     lastPages: Map<String, Int> = emptyMap(),
     showNoIndexPrompt: Boolean = true,
+    hasFolders: Boolean = false,
+    isIndexing: Boolean = false,
+    onIndexNow: () -> Unit = {},
     extraContent: (LazyListScope.() -> Unit)? = null,
 ) {
     // Count not loaded yet — render nothing rather than flashing the
@@ -1430,9 +1448,16 @@ private fun SearchEmptyState(
     }
     // Nothing indexed yet — keep the original onboarding-style prompt.
     if (indexedCount == 0 && showNoIndexPrompt) {
+        if (hasFolders) {
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                NothingIndexedState(isIndexing = isIndexing, onIndexNow = onIndexNow)
+            }
+            return
+        }
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -1450,7 +1475,7 @@ private fun SearchEmptyState(
                 "Add a folder of PDFs to start searching offline.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(16.dp))
             Button(onClick = onOpenLibrary) {
@@ -1531,8 +1556,8 @@ private fun SearchEmptyState(
                             doc = doc,
                             displayTitle = DocumentTitles.displayTitle(customTitles[doc.uri], doc.derivedTitle, doc.filename),
                             progressLabel = lastPageFor(lastPages, doc.uri)
-                                ?.let { readingProgressLabel(it, doc.pageCount) },
-                            onClick = { onOpenRecent(doc.uri, doc.filename) },
+                                ?.let { continueReadingLabel(it, doc.pageCount) },
+                            onClick = { onOpenRecent(doc.uri, doc.filename, savedPageOf(doc, lastPages)) },
                         )
                     }
                     // @spec SEARCH-UI-007, SEARCH-UI-011
@@ -1557,15 +1582,6 @@ private fun SearchEmptyState(
         // Merged Documents screen: the library body continues the idle surface.
         // @spec NAV-006
         extraContent?.invoke(this)
-
-        item {
-            Text(
-                text = "Tip: Use multiple words for AND matching — \"climate policy 2024\" finds lines containing all three terms.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.outline,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 20.dp),
-            )
-        }
     }
 }
 
@@ -1608,7 +1624,7 @@ private fun RecentDocumentRow(
                 Text(
                     text = doc.filename,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.outline,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.MiddleEllipsis,
                 )
@@ -1617,8 +1633,7 @@ private fun RecentDocumentRow(
                 // Continue-reading framing when a position exists; the plain
                 // page count otherwise.
                 // @spec LIB-PRG-003, LIB-PLU-001
-                text = progressLabel?.let { "Continue reading · $it" }
-                    ?: quantity(doc.pageCount, "page"),
+                text = progressLabel ?: quantity(doc.pageCount, "page"),
                 style = MaterialTheme.typography.labelSmall,
                 color = if (progressLabel != null) {
                     MaterialTheme.colorScheme.primary
@@ -1709,11 +1724,7 @@ private fun ExternalRecentRow(
                 Text(
                     text = externalRecentCaption(expired, keepFilePickApplies),
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (expired) {
-                        MaterialTheme.colorScheme.outline
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1754,7 +1765,7 @@ private fun SearchErrorState() {
             "Something went wrong while searching the index. Edit the query to try again.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            textAlign = TextAlign.Center,
         )
     }
 }
@@ -1768,7 +1779,8 @@ private fun NoResultsState(
     onClearFilters: () -> Unit,
 ) {
     Column(
-        modifier = Modifier.fillMaxSize().padding(32.dp),
+        // Scrolls for when the keyboard leaves too little room for the buttons.
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(32.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
@@ -1781,15 +1793,22 @@ private fun NoResultsState(
             Icon(Icons.Default.Search, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Spacer(Modifier.height(10.dp))
-        Text("No results for “$query”", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("No results for “$query”", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         Spacer(Modifier.height(8.dp))
-        Text("Try a different word, or check that the folder is indexed", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.outline)
+        Text(
+            // @spec SEARCH-UI-018
+            "Lumen looks for pages containing every word. Try fewer words, or use \"quotes\" for an exact phrase. " +
+                "Also check that the folder is indexed.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
         if (hasActiveFilters) {
             Spacer(Modifier.height(8.dp))
             Text(
                 "Filters are active and may be hiding matches.",
                 style = MaterialTheme.typography.bodyMedium,
-                color = Terracotta,
+                color = MaterialTheme.colorScheme.secondary,
             )
         }
         Spacer(Modifier.height(16.dp))

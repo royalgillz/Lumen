@@ -49,6 +49,8 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.FileNotFoundException
+import java.io.IOException
 import javax.inject.Inject
 
 /** Shared with the screen: the Failed state carrying exactly this message gets
@@ -92,7 +94,7 @@ class PdfViewerViewModel @Inject constructor(
         /** [wrongPassword] is true when a password was supplied and rejected, so
          *  the prompt can say "incorrect" rather than silently reopening. */
         data class NeedsPassword(val wrongPassword: Boolean = false) : DocumentState()
-        data class Failed(val message: String) : DocumentState()
+        data class Failed(val message: String, val canRetry: Boolean = false) : DocumentState()
     }
 
     private val _documentState = MutableStateFlow<DocumentState>(DocumentState.Idle)
@@ -178,6 +180,8 @@ class PdfViewerViewModel @Inject constructor(
             // The offer banner belongs to the outgoing document.
             // @spec VIEW-EXT-003
             _externalAccess.value = null
+            _displayTitle.value = null
+            _libraryDocument.value = null
         }
         lastOpenedUri = uriString
         lastOpenedPassword = password
@@ -279,13 +283,17 @@ class PdfViewerViewModel @Inject constructor(
                         runCatching {
                             val uriStr = parsedUri.toString()
                             val doc = documentDao.getByUri(uriStr)
-                            _libraryDocument.value = doc
-                            _displayTitle.value = doc?.let {
+                            val title = doc?.let {
                                 DocumentTitles.displayTitle(
                                     documentTitleDao.getTitle(uriStr),
                                     it.derivedTitle,
                                     it.filename,
                                 )
+                            }
+                            // Another document may have replaced this one meanwhile.
+                            if (openedUri.value == uriStr) {
+                                _libraryDocument.value = doc
+                                _displayTitle.value = title
                             }
                         }
                     }
@@ -364,13 +372,11 @@ class PdfViewerViewModel @Inject constructor(
                     // runs — access loss for the old document stays true even
                     // when a newer open superseded this one.
                     if (isActive) {
-                        _documentState.value = DocumentState.Failed(
-                            if (externalRow != null || orphanEphemeral) {
-                                MSG_EXTERNAL_ACCESS_EXPIRED
-                            } else {
-                                userMessageForOpenFailure(res.cause)
-                            }
-                        )
+                        _documentState.value = if (externalRow != null || orphanEphemeral) {
+                            DocumentState.Failed(MSG_EXTERNAL_ACCESS_EXPIRED)
+                        } else {
+                            openFailure(res.cause)
+                        }
                     }
                 }
             }
@@ -620,21 +626,6 @@ class PdfViewerViewModel @Inject constructor(
         }
     }
 
-    private fun userMessageForOpenFailure(cause: Throwable?): String {
-        if (cause is OutOfMemoryError) return OOM_MESSAGE
-        val msg = cause?.message.orEmpty()
-        if (msg.contains("Failed to allocate", ignoreCase = true) ||
-            msg.contains("OutOfMemory", ignoreCase = true) ||
-            msg.contains("OOM", ignoreCase = true)) return OOM_MESSAGE
-        if (msg.contains("permission", ignoreCase = true)) {
-            return "Permission denied.\nGo to Library, remove this folder, and re-add it to restore access."
-        }
-        if (msg.contains("FileNotFound", ignoreCase = true) || msg.contains("No such file", ignoreCase = true)) {
-            return "File not found.\nThis PDF may have been moved or deleted."
-        }
-        return if (msg.isNotBlank()) msg else "Unable to open this PDF."
-    }
-
     // ── In-document search (match-page model, lazy per-page highlights) ────────
     //
     // Navigation is page-based: the FTS index gives the matching pages cheaply
@@ -664,7 +655,7 @@ class PdfViewerViewModel @Inject constructor(
     private val _activePage = MutableStateFlow(-1)
     val activePage: StateFlow<Int> = _activePage.asStateFlow()
 
-    /** Rect on the active page to emphasise; -1 when none / not yet known. */
+    /** Occurrence on the active page to emphasise; -1 when none / not yet known. */
     private val _activeRectIndexOnPage = MutableStateFlow(-1)
     val activeRectIndexOnPage: StateFlow<Int> = _activeRectIndexOnPage.asStateFlow()
 
@@ -672,13 +663,15 @@ class PdfViewerViewModel @Inject constructor(
      * One-shot "scroll the view to this page" requests, emitted only by explicit
      * search actions (a new search landing, next/prev navigation). Events rather
      * than state: re-collecting state after rotation would re-jump the view to the
-     * match page and lose the reader's restored position.
+     * match page and lose the reader's restored position. Emitted BEFORE the new
+     * active occurrence is published, so the screen already knows it may pan to it.
      */
     private val _scrollToPage = MutableSharedFlow<Int>(extraBufferCapacity = 4)
     val scrollToPage: SharedFlow<Int> = _scrollToPage.asSharedFlow()
 
-    /** Lazily-populated per-page highlight rects, keyed by page index. An entry with
-     *  empty rects means "computed, nothing to draw" and is not recomputed. */
+    /** Lazily-populated per-page highlights, keyed by page index. An entry without
+     *  occurrences means "computed, nothing to draw"; entries are never replaced
+     *  within one search. */
     private val _pageHighlights = MutableStateFlow<Map<Int, PdfHighlighter.PageHighlights>>(emptyMap())
     val pageHighlights: StateFlow<Map<Int, PdfHighlighter.PageHighlights>> = _pageHighlights.asStateFlow()
 
@@ -697,6 +690,13 @@ class PdfViewerViewModel @Inject constructor(
     // Bumped whenever the search context changes; a highlight compute started
     // under an older generation must never write into the new search's cache.
     @Volatile private var searchGeneration = 0
+
+    /** Generation of the search still finding pages or counting matches; 0 when
+     *  idle. Holding the generation, not a flag, keeps a replaced search that
+     *  ends late from declaring the current one finished. */
+    // @spec VIEW-MATCH-006
+    private val _runningSearch = MutableStateFlow(0)
+    val runningSearch: StateFlow<Int> = _runningSearch.asStateFlow()
 
     /**
      * Run an in-document search for [keyword]. Always proceeds regardless of file
@@ -734,12 +734,15 @@ class PdfViewerViewModel @Inject constructor(
         searchUri = parsedUri
         searchKeyword = trimmed
         searchPassword = password
-        searchGeneration++
+        val generation = ++searchGeneration
+        _runningSearch.value = generation
         searchJob = viewModelScope.launch(Dispatchers.IO) {
             val pages = searchRepository.searchPagesInDocument(sanitized, docUri).take(MAX_MATCH_PAGES)
             _pageHighlights.value = emptyMap()
             _occurrenceTotal.value = 0
             _occurrenceOrdinal.value = 0
+            _activePage.value = -1
+            _activeRectIndexOnPage.value = -1
             _matchPages.value = pages
             if (pages.isEmpty()) {
                 // The FTS index knows nothing about documents that were never
@@ -747,13 +750,13 @@ class PdfViewerViewModel @Inject constructor(
                 // attachment), or encrypted/errored at index time. For those, fall
                 // back to scanning the open document's text page by page.
                 val scanned = if (isSearchableInIndex(docUri)) emptyList() else scanOpenDocument(trimmed)
+                ensureActive()
                 if (scanned.isEmpty()) {
-                    _activePage.value = -1
-                    _activeRectIndexOnPage.value = -1
+                    _runningSearch.compareAndSet(generation, 0)
                     return@launch
                 }
                 recompute()
-                startCountPass()
+                startCountPass(generation)
                 return@launch
             }
             // Land on the first occurrence at/after the preferred page (wrapping),
@@ -763,12 +766,12 @@ class PdfViewerViewModel @Inject constructor(
             var landed = false
             for (off in 0 until pages.size) {
                 val p = pages[(startIdx + off) % pages.size]
-                val n = rectsFor(p).rects.size
+                val n = rectsFor(p).occurrences.size
                 if (n > 0) {
+                    _scrollToPage.tryEmit(p)
                     _activePage.value = p
                     _activeRectIndexOnPage.value =
                         if (p == startPage) preferredOccurrence.coerceIn(0, n - 1) else 0
-                    _scrollToPage.tryEmit(p)
                     landed = true
                     break
                 }
@@ -776,19 +779,14 @@ class PdfViewerViewModel @Inject constructor(
             if (!landed) {
                 // Pages matched but none yielded rects (e.g. all heavy text pages that
                 // OOM-skipped). Still position on the start page so search "works".
+                _scrollToPage.tryEmit(startPage)
                 _activePage.value = startPage
                 _activeRectIndexOnPage.value = -1
-                _scrollToPage.tryEmit(startPage)
             }
             recompute()
-            startCountPass()
+            startCountPass(generation)
         }
     }
-
-    /** True while the fallback page-by-page scan is running, so the UI can show
-     *  "Searching…" instead of a premature "No matches". */
-    private val _isScanningFallback = MutableStateFlow(false)
-    val isScanningFallback: StateFlow<Boolean> = _isScanningFallback.asStateFlow()
 
     /** A document only trusts the FTS index for search when it finished indexing;
      *  missing or encrypted/errored documents get the fallback scan. */
@@ -813,31 +811,25 @@ class PdfViewerViewModel @Inject constructor(
         val renderer = currentRenderer ?: return emptyList()
         if (NormalizedMatcher.phrasesOf(keyword).isEmpty()) return emptyList()
         val found = mutableListOf<Int>()
-        _isScanningFallback.value = true
-        try {
-            for (p in 0 until renderer.pageCount) {
-                currentCoroutineContext().ensureActive()
-                val words = runCatching { renderer.wordsForPage(p) }.getOrNull().orEmpty()
-                if (words.isEmpty()) continue
-                // Words joined in reading order: adjacency inside a quoted
-                // phrase spans word boundaries exactly as the highlighter's
-                // page-text matching sees them.
-                val pageText = words.joinToString(" ") { it.text }
-                if (!NormalizedMatcher.matchesAllPhrases(pageText, keyword)) continue
-                found += p
-                _matchPages.value = found.toList()
-                if (found.size == 1) {
-                    // Land immediately on the first hit while the scan continues.
-                    val n = rectsFor(p).rects.size
-                    _activePage.value = p
-                    _activeRectIndexOnPage.value = if (n > 0) 0 else -1
-                    _scrollToPage.tryEmit(p)
-                    recompute()
-                }
-                if (found.size >= MAX_MATCH_PAGES) break
+        for (p in 0 until renderer.pageCount) {
+            currentCoroutineContext().ensureActive()
+            val words = runCatching { renderer.wordsForPage(p) }.getOrNull().orEmpty()
+            if (words.isEmpty()) continue
+            if (!NormalizedMatcher.matchesAllPhrases(pageTextOf(words), keyword)) continue
+            // Reading a page cannot be interrupted, so a search replaced meanwhile
+            // only learns it here, before it publishes anything.
+            currentCoroutineContext().ensureActive()
+            found += p
+            _matchPages.value = found.toList()
+            if (found.size == 1) {
+                // Land immediately on the first hit while the scan continues.
+                val n = rectsFor(p).occurrences.size
+                _scrollToPage.tryEmit(p)
+                _activePage.value = p
+                _activeRectIndexOnPage.value = if (n > 0) 0 else -1
+                recompute()
             }
-        } finally {
-            _isScanningFallback.value = false
+            if (found.size >= MAX_MATCH_PAGES) break
         }
         return found
     }
@@ -859,13 +851,14 @@ class PdfViewerViewModel @Inject constructor(
      * occurrence total settles. Each page goes through [rectsFor], which shares the
      * single MuPDF render permit and catches per-page OOM — safe on huge files.
      */
-    private fun startCountPass() {
+    private fun startCountPass(generation: Int) {
         countJob?.cancel()
         countJob = viewModelScope.launch(Dispatchers.IO) {
             for (p in _matchPages.value) {
                 if (!isActive) break
                 rectsFor(p)
             }
+            _runningSearch.compareAndSet(generation, 0)
         }
     }
 
@@ -952,10 +945,10 @@ class PdfViewerViewModel @Inject constructor(
         val w = size.width
         val h = size.height
         if (w <= 0f || h <= 0f) return PdfHighlighter.PageHighlights(page, emptyList(), 0f, 0f)
-        val rects = OcrWordBoxes.decode(row.wordBoxesJson)
+        val occurrences = OcrWordBoxes.decode(row.wordBoxesJson)
             .filter { box -> needles.any { NormalizedMatcher.findMatches(box.text, it).isNotEmpty() } }
-            .map { RectF(it.left * w, it.top * h, it.right * w, it.bottom * h) }
-        return PdfHighlighter.PageHighlights(page, rects, w, h)
+            .map { listOf(RectF(it.left * w, it.top * h, it.right * w, it.bottom * h)) }
+        return PdfHighlighter.PageHighlights(page, occurrences, w, h)
     }
 
     /**
@@ -996,10 +989,12 @@ class PdfViewerViewModel @Inject constructor(
     fun prevOccurrence() = step(-1)
 
     /**
-     * Step one occurrence in [dir] (+1 next, -1 prev). Walks rects within the active
+     * Step one occurrence in [dir] (+1 next, -1 prev). Walks matches within the active
      * page first, then advances to the adjacent match page that has rects (computing
-     * lazily, wrapping around), skipping match pages with no drawable rects.
+     * lazily, wrapping around), skipping match pages with no drawable rects. When no
+     * page has any, steps through the match pages themselves.
      */
+    // @spec VIEW-MATCH-008
     private fun step(dir: Int) {
         val pages = _matchPages.value
         if (pages.isEmpty()) return
@@ -1007,9 +1002,9 @@ class PdfViewerViewModel @Inject constructor(
         // IO, not Main: an uncached page runs native structured-text extraction here.
         navJob = viewModelScope.launch(Dispatchers.IO) {
             val page = _activePage.value
-            val curRects = if (page >= 0) rectsFor(page).rects.size else 0
+            val onPage = if (page >= 0) rectsFor(page).occurrences.size else 0
             val target = _activeRectIndexOnPage.value + dir
-            if (page >= 0 && target in 0 until curRects) {
+            if (page >= 0 && target in 0 until onPage) {
                 _activeRectIndexOnPage.value = target
                 recompute()
                 return@launch
@@ -1017,15 +1012,18 @@ class PdfViewerViewModel @Inject constructor(
             val base = pages.indexOf(page).coerceAtLeast(0)
             for (off in 1..pages.size) {
                 val p = pages[((base + dir * off) % pages.size + pages.size) % pages.size]
-                val n = rectsFor(p).rects.size
+                val n = rectsFor(p).occurrences.size
                 if (n > 0) {
+                    _scrollToPage.tryEmit(p)
                     _activePage.value = p
                     _activeRectIndexOnPage.value = if (dir > 0) 0 else n - 1
-                    _scrollToPage.tryEmit(p)
                     recompute()
                     return@launch
                 }
             }
+            val adjacent = pages[(base + dir).mod(pages.size)]
+            _scrollToPage.tryEmit(adjacent)
+            _activePage.value = adjacent
         }
     }
 
@@ -1037,7 +1035,7 @@ class PdfViewerViewModel @Inject constructor(
         val pages = _matchPages.value
         val hl = _pageHighlights.value
         var total = 0
-        for (p in pages) total += hl[p]?.rects?.size ?: 0
+        for (p in pages) total += hl[p]?.occurrences?.size ?: 0
         val active = _activePage.value
         val rect = _activeRectIndexOnPage.value
         val ordinal = if (active < 0 || rect < 0) {
@@ -1046,7 +1044,7 @@ class PdfViewerViewModel @Inject constructor(
             var before = 0
             for (p in pages) {
                 if (p == active) break
-                before += hl[p]?.rects?.size ?: 0
+                before += hl[p]?.occurrences?.size ?: 0
             }
             before + rect + 1
         }
@@ -1061,6 +1059,7 @@ class PdfViewerViewModel @Inject constructor(
         countJob?.cancel()
         navJob?.cancel()
         searchGeneration++
+        _runningSearch.value = 0
         _matchPages.value = emptyList()
         _pageHighlights.value = emptyMap()
         _occurrenceOrdinal.value = 0
@@ -1148,6 +1147,41 @@ class PdfViewerViewModel @Inject constructor(
             safRepository.saveLastPage(uri, page)
         }
     }
+}
+
+/** [words] joined in reading order as the highlighter sees them: a newline between
+ *  lines lets the matcher join a word hyphenated across them. */
+// @spec VIEW-MATCH-003
+internal fun pageTextOf(words: List<MuPdfPageRenderer.WordBox>): String = buildString {
+    words.forEachIndexed { i, w ->
+        if (i > 0) append(if (w.line == words[i - 1].line) ' ' else '\n')
+        append(w.text)
+    }
+}
+
+/** What the reader is told when a PDF does not open. The library's own error text
+ *  never reaches the screen, and a retry is offered only where it can help. */
+// @spec VIEW-FAIL-001
+internal fun openFailure(cause: Throwable?): PdfViewerViewModel.DocumentState.Failed {
+    // MuPDF rethrows what the file stream threw as its own exception, so the
+    // original type often survives only in the message.
+    val msg = cause?.message.orEmpty()
+    fun says(vararg parts: String) = parts.any { msg.contains(it, ignoreCase = true) }
+    val (text, canRetry) = when {
+        cause is OutOfMemoryError || says("Failed to allocate", "OutOfMemory", "OOM") ->
+            OOM_MESSAGE to true
+        cause is SecurityException || says("permission") ->
+            "Permission denied.\nGo to Library, remove this folder, and re-add it to restore access." to false
+        cause is FileNotFoundException || says("FileNotFound", "No such file") ->
+            "File not found.\nThis PDF may have been moved or deleted." to true
+        // A pipe instead of a real file: some apps stream what they share.
+        says("Illegal seek", "ESPIPE") ->
+            "The other app doesn't let Lumen read this PDF directly.\nSave it to your device, then open it from there." to false
+        cause is IOException || says("IOException") ->
+            "Couldn't read this PDF." to true
+        else -> "This PDF looks damaged and can't be opened." to false
+    }
+    return PdfViewerViewModel.DocumentState.Failed(text, canRetry)
 }
 
 private const val OOM_MESSAGE =

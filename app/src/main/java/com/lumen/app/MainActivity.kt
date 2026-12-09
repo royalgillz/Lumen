@@ -1,5 +1,6 @@
 package com.lumen.app
 
+import android.app.UiModeManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -11,8 +12,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -23,6 +26,7 @@ import com.lumen.app.launcher.SearchLaunch
 import com.lumen.app.ui.navigation.LumenNavGraph
 import com.lumen.app.ui.theme.LumenTheme
 import com.lumen.app.ui.theme.resolveDarkTheme
+import com.lumen.app.ui.theme.systemNightModeFor
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -32,7 +36,10 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
     @Inject lateinit var recentShortcutsUpdater: RecentShortcutsUpdater
-    private var externalPdfState: androidx.compose.runtime.MutableState<ExternalPdf?>? = null
+    // Held here, not in the composition: a launch that brings back a killed
+    // activity reaches onNewIntent before the first composition.
+    // @spec NAV-018
+    private val externalPdf = mutableStateOf<ExternalPdf?>(null)
     // Monotonic per-delivery counter: re-sending the same document is a fresh
     // delivery (distinct id → the graph re-pushes the viewer), while rotation /
     // process restore re-processes the sticky intent under the last id (the
@@ -55,7 +62,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        maybeRequestNotificationPermission()
         externalPdfRequestId = savedInstanceState?.getLong(KEY_EXTERNAL_PDF_REQUEST_ID) ?: 0L
         externalPdfName = savedInstanceState?.getString(KEY_EXTERNAL_PDF_NAME)
         if (savedInstanceState == null) routeSearchEntry(intent)
@@ -68,19 +74,28 @@ class MainActivity : ComponentActivity() {
                 recentShortcutsUpdater.observe()
             }
         }
-        val initialExternalPdf =
-            processExternalIntent(intent, newDelivery = savedInstanceState == null)
-        setContent {
-            val externalPdf = androidx.compose.runtime.remember {
-                androidx.compose.runtime.mutableStateOf(initialExternalPdf)
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.rescanIfDue()
+                viewModel.shouldAskForNotifications.collect { if (it) askForNotificationsOnce() }
             }
-            externalPdfState = externalPdf
+        }
+        externalPdf.value = processExternalIntent(intent, newDelivery = savedInstanceState == null)
+        setContent {
             // Nothing composes until theme, layout, and destination have loaded
             // from DataStore — a dark-theme user never sees a light first frame.
             // @spec SET-APPEAR-005, NAV-003
             val themeMode by viewModel.themeMode.collectAsState()
             val navConfig by viewModel.navConfig.collectAsState()
             themeMode?.let { mode ->
+                // Android keeps this choice and draws the next launch screen with it.
+                // @spec SET-APPEAR-005
+                LaunchedEffect(mode) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        getSystemService(UiModeManager::class.java)
+                            .setApplicationNightMode(systemNightModeFor(mode))
+                    }
+                }
                 LumenTheme(darkTheme = resolveDarkTheme(mode, isSystemInDarkTheme())) {
                     navConfig?.let { config ->
                         LumenNavGraph(
@@ -100,7 +115,7 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         routeSearchEntry(intent)
-        externalPdfState?.value = processExternalIntent(intent, newDelivery = true)
+        externalPdf.value = processExternalIntent(intent, newDelivery = true)
     }
 
     // Launcher search entries (static shortcut, widget, PROCESS_TEXT) hand
@@ -122,7 +137,9 @@ class MainActivity : ComponentActivity() {
      * On Android 13+ the foreground-service indexing notification is suppressed unless the
      * user has granted POST_NOTIFICATIONS. Request it once; indexing still runs if declined.
      */
-    private fun maybeRequestNotificationPermission() {
+    // @spec NAV-019
+    private fun askForNotificationsOnce() {
+        viewModel.onNotificationsAsked()
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         val granted = ContextCompat.checkSelfPermission(
             this, android.Manifest.permission.POST_NOTIFICATIONS,
@@ -144,9 +161,7 @@ class MainActivity : ComponentActivity() {
         val name: String
         if (newDelivery) {
             val mime = runCatching { contentResolver.getType(data) }.getOrNull().orEmpty()
-            val looksLikePdf = mime.equals("application/pdf", ignoreCase = true) ||
-                path.endsWith(".pdf", ignoreCase = true)
-            if (!looksLikePdf) return null
+            if (!looksLikePdf(intent.type, mime, path)) return null
             viewModel.takePersistableReadIfOffered(data, intent.flags)
             name = queryDisplayName(data)
                 ?: data.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
@@ -177,3 +192,11 @@ class MainActivity : ComponentActivity() {
         const val KEY_EXTERNAL_PDF_NAME = "external_pdf_name"
     }
 }
+
+/** A VIEW intent is taken as a PDF when the sender, the file's provider, or its
+ *  name says so. Senders are often right where a provider answers "unknown". */
+// @spec NAV-020
+internal fun looksLikePdf(intentType: String?, providerType: String?, uri: String): Boolean =
+    intentType.equals("application/pdf", ignoreCase = true) ||
+        providerType.equals("application/pdf", ignoreCase = true) ||
+        uri.endsWith(".pdf", ignoreCase = true)

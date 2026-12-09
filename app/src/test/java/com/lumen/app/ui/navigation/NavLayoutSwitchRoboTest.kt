@@ -39,10 +39,10 @@ import org.robolectric.annotation.GraphicsMode
  * Compose runtime, with stub screens standing in for the Hilt-backed ones.
  * The re-root rules and navigation options come from the SAME production
  * functions LumenNavGraph uses (modeHomeFor, reRootsOnTab, backGuardTarget,
- * barNavOptions); only the host wiring is mirrored here and must be kept in
+ * barNavOptions, showSearchHome); only the host wiring is mirrored here and must be kept in
  * step with LumenNavGraph by hand.
  */
-// @spec NAV-004, NAV-012, NAV-014, NAV-015
+// @spec NAV-004, NAV-012, NAV-014, NAV-015, NAV-017
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35])
@@ -285,6 +285,66 @@ class NavLayoutSwitchRoboTest {
         rule.onNodeWithTag("tab:search").performClick()
         rule.waitForIdle()
         rule.onNodeWithTag("screen:search").assertExists()
+    }
+
+    // The leaving viewer stays tappable during its fade: a second Back must not
+    // take the start destination with it and leave the app blank.
+    // @spec NAV-017
+    @Test
+    fun closingTheViewerTwice_keepsTheScreenBeneath() {
+        val h = setHarness(NavLayoutMode.THREE_TAB)
+        rule.runOnIdle { h.capture.navController!!.navigate("viewer/doc1") }
+        rule.waitForIdle()
+
+        rule.runOnIdle {
+            h.capture.navController!!.closeScreen("viewer/{uri}")
+            h.capture.navController!!.closeScreen("viewer/{uri}")
+        }
+        rule.waitForIdle()
+
+        rule.onNodeWithTag("screen:search").assertExists()
+        assertEquals(Screen.Search.route, h.capture.currentEntry?.destination?.route)
+    }
+
+    // @spec SEARCH-ENTRY-008
+    @Test
+    fun searchDelivery_overAViewerOnTheHome_showsTheHome() {
+        val h = setHarness(NavLayoutMode.THREE_TAB)
+        rule.runOnIdle { h.capture.navController!!.navigate("viewer/doc1") }
+        rule.waitForIdle()
+
+        deliverSearch(h)
+
+        rule.onNodeWithTag("screen:search").assertExists()
+        rule.onNodeWithTag("screen:viewer").assertDoesNotExist()
+    }
+
+    // The tab beneath the viewer keeps its place, without the viewer on it.
+    // @spec SEARCH-ENTRY-008
+    @Test
+    fun searchDelivery_overAViewerOnAnotherTab_showsTheHome_andTheTabReturnsWithoutIt() {
+        val h = setHarness(NavLayoutMode.THREE_TAB)
+        rule.onNodeWithTag("tab:library").performClick()
+        rule.waitForIdle()
+        rule.runOnIdle { h.capture.navController!!.navigate("viewer/doc1") }
+        rule.waitForIdle()
+
+        deliverSearch(h)
+        rule.onNodeWithTag("screen:search").assertExists()
+
+        rule.onNodeWithTag("tab:library").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithTag("screen:library").assertExists()
+        rule.onNodeWithTag("screen:viewer").assertDoesNotExist()
+    }
+
+    private fun deliverSearch(h: HarnessHandle) {
+        rule.runOnIdle {
+            h.capture.navController!!.showSearchHome(
+                modeHomeFor(h.mode.value), "viewer/{uri}", h.capture.stackRoot!!,
+            )
+        }
+        rule.waitForIdle()
     }
 
     // A layout switch never replays an already-handled external delivery, and

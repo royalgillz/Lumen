@@ -2,11 +2,14 @@ package com.lumen.app.ui.viewer
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -123,13 +126,15 @@ import com.lumen.app.data.db.entity.BookmarkEntity
 import com.lumen.app.data.fs.ExternalAccessOffer
 import com.lumen.app.data.fs.ExternalAccessPickerTargets
 import com.lumen.app.data.fs.LumenPdfsFolder
+import com.lumen.app.data.pdf.PdfHighlighter
 import com.lumen.app.domain.usecase.KeepExternalAccessUseCase
+import com.lumen.app.ui.common.quantity
 import com.lumen.app.ui.theme.LocalLumenDarkTheme
-import com.lumen.app.ui.theme.Terracotta
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.FileOutputStream
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -173,7 +178,7 @@ fun PdfViewerScreen(
     val activeRectIndexOnPage by viewModel.activeRectIndexOnPage.collectAsState()
     val pageHighlights by viewModel.pageHighlights.collectAsState()
     val bookmarks by viewModel.bookmarks.collectAsState()
-    val isScanningFallback by viewModel.isScanningFallback.collectAsState()
+    val runningSearch by viewModel.runningSearch.collectAsState()
     // Make-permanent offer state for the CURRENT external document (null for
     // library documents); decided once per open by the ViewModel.
     // @spec VIEW-EXT-003
@@ -235,6 +240,15 @@ fun PdfViewerScreen(
     var suppressRestoredSearchJump by remember(uri) {
         mutableStateOf(restoredAfterProcessDeath && restoredQuery.length >= 2)
     }
+    // The view may pan to the active match only once a search action of this
+    // composition asked for it: a restored or rotated viewer shows the same match
+    // as active while the reader may have moved on.
+    // @spec VIEW-SESS-001
+    var panToMatch by remember(uri) { mutableStateOf(false) }
+    // Highlights last handed to the view, to tell a new query from a growing one.
+    var paintedHighlights by remember(uri) {
+        mutableStateOf(emptyMap<Int, PdfHighlighter.PageHighlights>())
+    }
     var showBrightnessSlider by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showBookmarksSheet by remember { mutableStateOf(false) }
@@ -254,7 +268,7 @@ fun PdfViewerScreen(
     var brightnessTouched by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
     var controlsTouchTick by remember { mutableIntStateOf(0) }
-    var zoomPercent by remember { mutableIntStateOf(100) }
+    var zoomPercent by remember(uri) { mutableIntStateOf(100) }
     // True while the fast-scroll thumb is dragged or a fling runs — the zoom
     // pill yields to the thumb (they share the right edge).
     var scrollActivity by remember { mutableStateOf(false) }
@@ -300,14 +314,7 @@ fun PdfViewerScreen(
         if (dest != null) {
             scope.launch {
                 val saved = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val src = Uri.parse(uri)
-                        context.contentResolver.openInputStream(src)!!.use { input ->
-                            context.contentResolver.openOutputStream(dest)!!.use { output ->
-                                input.copyTo(output)
-                            }
-                        }
-                    }.isSuccess
+                    savePdfCopy(context.contentResolver, Uri.parse(uri), dest)
                 }
                 snackbarHostState.showSnackbar(if (saved) "Copy saved" else "Couldn't save copy")
             }
@@ -333,9 +340,11 @@ fun PdfViewerScreen(
     ) { tree ->
         if (tree != null) {
             scope.launch {
-                libraryViewModel.addFolderAndWait(tree)
+                val added = libraryViewModel.addFolderAndWait(tree)
                 viewModel.onExternalFolderAdded()
-                snackbarHostState.showSnackbar("Folder added — Lumen is indexing it")
+                snackbarHostState.showSnackbar(
+                    if (added) "Folder added — Lumen is indexing it" else "This folder is already in your library"
+                )
             }
         }
     }
@@ -349,9 +358,11 @@ fun PdfViewerScreen(
         if (tree != null) {
             showLumenPdfsSheet = false
             scope.launch {
-                libraryViewModel.addFolderAndWait(tree)
+                val added = libraryViewModel.addFolderAndWait(tree)
                 viewModel.onExternalFolderAdded()
-                snackbarHostState.showSnackbar("Lumen-pdfs added — indexing now")
+                snackbarHostState.showSnackbar(
+                    if (added) "Lumen-pdfs added — indexing now" else "This folder is already in your library"
+                )
             }
         }
     }
@@ -507,7 +518,6 @@ fun PdfViewerScreen(
                 window.statusBarColor =
                     if (previousStatusBarColor == statusBarColor) android.graphics.Color.TRANSPARENT
                     else previousStatusBarColor
-                WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = !isDarkTheme
             }
         }
     }
@@ -543,6 +553,9 @@ fun PdfViewerScreen(
     LaunchedEffect(uri, isLoaded) {
         if (!isLoaded || resumePromptShown) return@LaunchedEffect
         val lastPage = viewModel.resumePage?.takeIf { it >= 0 } ?: return@LaunchedEffect
+        // The file may have fewer pages now than when the page was saved.
+        val pages = (documentState as? PdfViewerViewModel.DocumentState.Loaded)?.renderer?.pageCount ?: 0
+        if (lastPage >= pages) return@LaunchedEffect
         // Also compare against initialPage: restoring after process death already
         // opens at the saved page, so offering to "resume" there is noise.
         if (lastPage != pageNumber && lastPage != initialPage) {
@@ -557,7 +570,6 @@ fun PdfViewerScreen(
             )
             if (result == SnackbarResult.ActionPerformed) {
                 pdfDocView.value?.jumpToPage(lastPage, animate = true)
-                displayPage.intValue = lastPage
             }
         }
     }
@@ -622,6 +634,7 @@ fun PdfViewerScreen(
                 suppressRestoredSearchJump = false
                 return@collect
             }
+            panToMatch = true
             pdfDocView.value?.jumpToPage(page, animate = true)
         }
     }
@@ -637,18 +650,36 @@ fun PdfViewerScreen(
 
     // Push every computed page's highlights to the view — visible neighbours paint
     // too, not just the centre page.
-    LaunchedEffect(pageHighlights, activePage, activeRectIndexOnPage) {
+    // @spec VIEW-MATCH-007
+    LaunchedEffect(pageHighlights, activePage, activeRectIndexOnPage, runningSearch) {
         val v = pdfDocView.value ?: return@LaunchedEffect
-        val byPage = pageHighlights
-            .filterValues { it.rects.isNotEmpty() && it.pageWidthPts > 0f }
-            .mapValues { (_, ph) ->
-                PdfDocumentView.PageHighlightSet(ph.rects, ph.pageWidthPts, ph.pageHeightPts)
-            }
-        if (byPage.isEmpty()) {
-            v.clearHighlight()
-        } else {
-            v.setHighlights(byPage, activePage, activeRectIndexOnPage)
+        val drawable = pageHighlights
+            .filterValues { it.occurrences.isNotEmpty() && it.pageWidthPts > 0f }
+        if (drawable.isEmpty()) {
+            // The previous query's highlights stay up until this one has its own;
+            // clearing them here made them blink at every pause while typing.
+            if (runningSearch == 0) v.clearHighlight()
+            return@LaunchedEffect
         }
+        // Entries are never replaced within one search, so a changed one means a new
+        // query, whose active match the view must pan to even at the same page and index.
+        if (paintedHighlights.any { (page, ph) -> drawable[page] !== ph }) v.clearHighlight()
+        paintedHighlights = drawable
+        v.setHighlights(
+            byPage = drawable.mapValues { (_, ph) ->
+                PdfDocumentView.PageHighlightSet(ph.occurrences.flatten(), ph.pageWidthPts, ph.pageHeightPts)
+            },
+            activePage = activePage,
+            activeIndex = drawable[activePage]?.firstRectOf(activeRectIndexOnPage) ?: -1,
+            activeCount = drawable[activePage]?.occurrences?.getOrNull(activeRectIndexOnPage)?.size ?: 1,
+            allowPan = panToMatch,
+        )
+    }
+
+    fun stepToMatch(step: () -> Unit) {
+        suppressRestoredSearchJump = false
+        panToMatch = true
+        step()
     }
 
     // Sync scroll mode → view
@@ -844,7 +875,6 @@ fun PdfViewerScreen(
             } else {
                 val state = documentState
                 if (state is PdfViewerViewModel.DocumentState.Failed) {
-                    val canRetry = state.message.contains("too much memory", ignoreCase = true)
                     // An expired external doc gets its escape hatch right on the
                     // failure screen — the same keep-file picker the banner
                     // offers, not a dead-end message.
@@ -869,7 +899,7 @@ fun PdfViewerScreen(
                                     Unit
                                 }
                             }
-                            canRetry -> { { viewModel.retry() } }
+                            state.canRetry -> { { viewModel.retry() } }
                             else -> null
                         },
                         retryLabel = if (accessExpired) "Keep access to this file" else "Try again",
@@ -913,8 +943,9 @@ fun PdfViewerScreen(
                                         }
                                         override fun onExternalLinkTap(uri: String) {
                                             handleExternalLink(ctx, uri) {
-                                                showControls = true
-                                                controlsTouchTick++
+                                                scope.launch {
+                                                    snackbarHostState.showSnackbar("No app can open this link")
+                                                }
                                             }
                                         }
                                         override fun onInternalLinkTap(pageIndex: Int) {
@@ -1155,7 +1186,7 @@ fun PdfViewerScreen(
                             Icon(
                                 Icons.Default.Search,
                                 contentDescription = "Search in document",
-                                tint = if (isViewerSearchActive) Terracotta else MaterialTheme.colorScheme.onSurface,
+                                tint = if (isViewerSearchActive) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface,
                             )
                         }
                         Box {
@@ -1243,7 +1274,7 @@ fun PdfViewerScreen(
                                         Icon(
                                             Icons.Default.BrightnessMedium,
                                             contentDescription = null,
-                                            tint = if (showBrightnessSlider) Terracotta else MaterialTheme.colorScheme.onSurface,
+                                            tint = if (showBrightnessSlider) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface,
                                         )
                                     },
                                     onClick = {
@@ -1299,16 +1330,24 @@ fun PdfViewerScreen(
                                 textStyle = MaterialTheme.typography.bodyMedium,
                             )
                             if (matchPages.isNotEmpty()) {
+                                // Pages can match although nothing on them can be
+                                // highlighted; then the arrows step through the pages.
+                                // @spec VIEW-MATCH-008
                                 Text(
-                                    text = "${occurrenceOrdinal.coerceAtLeast(1)} / ${occurrenceTotal.coerceAtLeast(1)}",
+                                    text = when {
+                                        occurrenceTotal > 0 -> "${occurrenceOrdinal.coerceAtLeast(1)} / $occurrenceTotal"
+                                        runningSearch != 0 -> "Searching…"
+                                        else -> "Found on ${quantity(matchPages.size, "page")}"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
+                                    fontFamily = if (occurrenceTotal > 0) FontFamily.Monospace else null,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(horizontal = 4.dp),
                                 )
-                                val canNavigate = occurrenceTotal > 1
+                                val canNavigate = occurrenceTotal > 1 ||
+                                    (occurrenceTotal == 0 && runningSearch == 0 && matchPages.size > 1)
                                 IconButton(
-                                    onClick = { viewModel.prevOccurrence() },
+                                    onClick = { stepToMatch { viewModel.prevOccurrence() } },
                                     enabled = canNavigate,
                                     modifier = Modifier.size(36.dp),
                                 ) {
@@ -1319,7 +1358,7 @@ fun PdfViewerScreen(
                                     )
                                 }
                                 IconButton(
-                                    onClick = { viewModel.nextOccurrence() },
+                                    onClick = { stepToMatch { viewModel.nextOccurrence() } },
                                     enabled = canNavigate,
                                     modifier = Modifier.size(36.dp),
                                 ) {
@@ -1336,7 +1375,7 @@ fun PdfViewerScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(horizontal = 8.dp),
                                 )
-                            } else if (isScanningFallback) {
+                            } else if (runningSearch != 0) {
                                 Text(
                                     "Searching…",
                                     style = MaterialTheme.typography.labelSmall,
@@ -1390,7 +1429,10 @@ fun PdfViewerScreen(
                                     controlsTouchTick++
                                 },
                                 modifier = Modifier.weight(1f),
-                                colors = SliderDefaults.colors(thumbColor = Terracotta, activeTrackColor = Terracotta),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = MaterialTheme.colorScheme.secondary,
+                                    activeTrackColor = MaterialTheme.colorScheme.secondary,
+                                ),
                             )
                             Icon(
                                 Icons.Default.BrightnessHigh,
@@ -1414,20 +1456,16 @@ fun PdfViewerScreen(
     }
 }
 
-private fun handleExternalLink(
+/** [rawUri] is a link the renderer classed as external, so it carries its own scheme. */
+// @spec VIEW-LINK-001
+internal fun handleExternalLink(
     context: android.content.Context,
     rawUri: String,
     onError: () -> Unit,
 ) {
-    if (rawUri.isBlank()) return
-    val normalized = if (rawUri.startsWith("http://", ignoreCase = true) ||
-        rawUri.startsWith("https://", ignoreCase = true) ||
-        rawUri.startsWith("mailto:", ignoreCase = true) ||
-        rawUri.startsWith("tel:", ignoreCase = true)
-    ) rawUri else "https://$rawUri"
     try {
         context.startActivity(
-            Intent(Intent.ACTION_VIEW, Uri.parse(normalized)).apply {
+            Intent(Intent.ACTION_VIEW, Uri.parse(rawUri).normalizeScheme()).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             },
         )
@@ -1435,6 +1473,50 @@ private fun handleExternalLink(
         onError()
     } catch (_: SecurityException) {
         onError()
+    }
+}
+
+/** Streams the PDF into [dest], a file the system picker returned. False when it failed. */
+// @spec VIEW-COPY-001
+internal fun savePdfCopy(resolver: ContentResolver, src: Uri, dest: Uri): Boolean {
+    // The picker also lets the reader choose the open PDF itself.
+    val destId = SafDocumentUris.documentIdOf(dest.toString())
+    if (destId != null && src.authority == dest.authority &&
+        destId == SafDocumentUris.documentIdOf(src.toString())
+    ) return false
+    var written = 0L
+    return try {
+        resolver.openInputStream(src)!!.use { input ->
+            val buffer = ByteArray(64 * 1024)
+            // Read before the destination is opened, so a source that fails at once leaves it alone.
+            var n = input.read(buffer)
+            check(n > 0) { "empty source" }
+            // "rw" keeps the old bytes until they are overwritten: the destination may be the
+            // open PDF under another provider's URI, which "wt" would empty before it is read.
+            val output = runCatching { resolver.openFileDescriptor(dest, "rw") }.getOrNull()
+                ?.let { ParcelFileDescriptor.AutoCloseOutputStream(it) }
+                ?: resolver.openOutputStream(dest, "wt")!!
+            output.use { out ->
+                while (n >= 0) {
+                    out.write(buffer, 0, n)
+                    written += n
+                    n = input.read(buffer)
+                }
+                // Cut off what is left of a longer file that was there before.
+                (out as? FileOutputStream)?.channel?.let { if (it.size() > written) it.truncate(written) }
+            }
+        }
+        true
+    } catch (_: Exception) {
+        // The reader may have picked a file that already existed; one we have not
+        // written to yet is deleted only when it is the picker's new empty file.
+        val leftover = written > 0L || runCatching {
+            resolver.query(dest, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
+                it.moveToFirst() && !it.isNull(0) && it.getLong(0) == 0L
+            } == true
+        }.getOrDefault(false)
+        if (leftover) runCatching { DocumentsContract.deleteDocument(resolver, dest) }
+        false
     }
 }
 
@@ -1557,11 +1639,7 @@ private fun BookmarksSheet(
     }
 }
 
-/**
- * Print via the system print framework. The PDF is already print-ready, so the
- * adapter streams the original bytes straight to the print spooler — no
- * re-rendering, and everything stays on-device.
- */
+/** Print via the system print framework; see [PdfPrintAdapter]. */
 private fun printPdf(
     context: android.content.Context,
     rawUri: String,
@@ -1579,45 +1657,9 @@ private fun printPdf(
         onError()
         return
     }
-    val adapter = object : android.print.PrintDocumentAdapter() {
-        override fun onLayout(
-            oldAttributes: android.print.PrintAttributes?,
-            newAttributes: android.print.PrintAttributes?,
-            cancellationSignal: android.os.CancellationSignal?,
-            callback: LayoutResultCallback,
-            extras: android.os.Bundle?,
-        ) {
-            if (cancellationSignal?.isCanceled == true) {
-                callback.onLayoutCancelled()
-                return
-            }
-            val info = android.print.PrintDocumentInfo.Builder(filename)
-                .setContentType(android.print.PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
-                .build()
-            callback.onLayoutFinished(info, newAttributes != oldAttributes)
-        }
-
-        override fun onWrite(
-            pages: Array<out android.print.PageRange>?,
-            destination: android.os.ParcelFileDescriptor,
-            cancellationSignal: android.os.CancellationSignal?,
-            callback: WriteResultCallback,
-        ) {
-            try {
-                val copied = context.contentResolver.openInputStream(uri)?.use { input ->
-                    java.io.FileOutputStream(destination.fileDescriptor).use { output ->
-                        input.copyTo(output)
-                    }
-                }
-                if (copied == null) {
-                    callback.onWriteFailed("Cannot open PDF")
-                    return
-                }
-                callback.onWriteFinished(arrayOf(android.print.PageRange.ALL_PAGES))
-            } catch (e: Exception) {
-                callback.onWriteFailed(e.message)
-            }
-        }
+    val resolver = context.contentResolver
+    val adapter = PdfPrintAdapter(filename) { signal ->
+        resolver.openAssetFileDescriptor(uri, "r", signal)?.createInputStream()
     }
     try {
         printManager.print(filename, adapter, android.print.PrintAttributes.Builder().build())

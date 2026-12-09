@@ -14,25 +14,23 @@ interface PageTextDao {
 
     // Caller must sanitize :query first — bare `"` or `*` throws a SQLiteException.
     //
-    // One row per matching PAGE (all tokens somewhere on the page). No ORDER BY:
-    // candidates come back in rowid order and are ranked in Kotlin from the
-    // matchinfo blob — ordering by filename here would bias the candidate cap
-    // toward alphabetically-early documents.
+    // One light row per matching PAGE (all tokens somewhere on the page): every
+    // match is fetched and ranked in Kotlin on each keystroke, so what a result
+    // shows comes from searchDocuments and textsForPages. FTS4 walks its rows
+    // backwards without sorting, so a match set past :limit loses its oldest pages.
+    // @spec SEARCH-RANK-010
     @Query("""
-        SELECT t.pageId AS pageId, p.pageNumber, p.isOcr,
-               matchinfo(page_text_fts, 'pcnalx') AS matchInfo,
-               d.id AS docId, d.uri, d.filename, d.treeUri, d.indexedAt,
-               d.derivedTitle, dt.title AS customTitle
+        SELECT p.id AS pageId, p.docId, p.pageNumber, p.isOcr,
+               matchinfo(page_text_fts, 'pcnalx') AS matchInfo
         FROM page_text_fts
-        JOIN page_text AS t ON page_text_fts.rowid = t.pageId
-        JOIN pages     AS p ON t.pageId = p.id
+        JOIN pages     AS p ON page_text_fts.rowid = p.id
         JOIN documents AS d ON p.docId = d.id
-        LEFT JOIN document_titles AS dt ON dt.docUri = d.uri
         WHERE page_text_fts MATCH :query
           AND d.status = 'indexed'
           AND (:filterByFolder = 0 OR d.treeUri IN (:treeUris))
           AND (:ocrOnly = 0 OR p.isOcr = 1)
           AND (:minIndexedAt = 0 OR d.indexedAt >= :minIndexedAt)
+        ORDER BY page_text_fts.rowid DESC
         LIMIT :limit
     """)
     suspend fun searchPages(
@@ -43,6 +41,21 @@ interface PageTextDao {
         minIndexedAt: Long,
         limit: Int,
     ): List<PageSearchRow>
+
+    // What a result row says about its document, and what the filename lane matches.
+    // Whatever the status: a file that is locked, unreadable or still waiting can
+    // be found by name. Token matching happens in Kotlin (SearchRepository):
+    // SQLite's lower() is ASCII-only.
+    // @spec SEARCH-QRY-004, SEARCH-QRY-013
+    @Query("""
+        SELECT d.id, d.uri, d.filename, d.treeUri, d.status, d.indexedAt,
+               d.derivedTitle, dt.title AS customTitle
+        FROM documents d
+        LEFT JOIN document_titles dt ON dt.docUri = d.uri
+        WHERE (:filterByFolder = 0 OR d.treeUri IN (:treeUris))
+          AND (:minIndexedAt = 0 OR d.indexedAt >= :minIndexedAt)
+    """)
+    suspend fun searchDocuments(filterByFolder: Int, treeUris: List<String>, minIndexedAt: Long): List<SearchDocumentRow>
 
     // Page-0 text for title derivation (indexing recomputes; backfill fills NULLs).
     // Only its start: a title is in the first lines, and a row larger than the 2 MB
@@ -82,15 +95,20 @@ interface PageTextDao {
     suspend fun searchPagesInDocument(query: String, docUri: String): List<Int>
 }
 
-data class PageSearchRow(
+class PageSearchRow(
     val pageId: Long,
+    val docId: Long,
     val pageNumber: Int,
     val isOcr: Boolean,
     val matchInfo: ByteArray?,
-    val docId: Long,
+)
+
+data class SearchDocumentRow(
+    val id: Long,
     val uri: String,
     val filename: String,
     val treeUri: String,
+    val status: String,
     val indexedAt: Long?,
     val derivedTitle: String?,
     val customTitle: String?,

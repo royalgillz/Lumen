@@ -33,6 +33,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -40,10 +42,13 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.launchIn
@@ -51,6 +56,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
@@ -90,6 +96,9 @@ class SearchViewModel @Inject constructor(
 
     private val _searchFailed = MutableStateFlow(false)
     val searchFailed: StateFlow<Boolean> = _searchFailed
+
+    // The search the shown results answer; the background refresh runs it again.
+    private var shownSearch: Triple<String, SearchFilters, ScorerVariant>? = null
 
     // Null until the first DB emission, so the UI can distinguish "still loading"
     // from a genuinely empty library and not flash the "Nothing indexed" state.
@@ -331,38 +340,32 @@ class SearchViewModel @Inject constructor(
                 _searchFailed.value = false
             }
             .debounce(200)
-            .mapLatest { (q, f, v) ->
-                if (q.length < 2) {
-                    SearchOutcome.Idle
-                } else {
-                    try {
-                        SearchOutcome.Success(searchUseCase(q, f, v))
-                    } catch (e: Exception) {
-                        if (e is CancellationException) throw e
-                        SearchOutcome.Error
-                    }
-                }
-            }
-            .onEach { outcome ->
-                when (outcome) {
-                    SearchOutcome.Idle -> {
-                        _results.value = emptyList()
-                        _isTruncated.value = false
-                        _searchFailed.value = false
-                    }
-                    is SearchOutcome.Success -> {
-                        _results.value = outcome.output.results
-                        _isTruncated.value = outcome.output.isTruncated
-                        _searchFailed.value = false
-                    }
-                    SearchOutcome.Error -> {
-                        _results.value = emptyList()
-                        _isTruncated.value = false
-                        _searchFailed.value = true
-                    }
-                }
+            .mapLatest { search -> search to runSearch(search) }
+            .onEach { (search, outcome) ->
+                shownSearch = search
+                show(outcome)
                 _isSearching.value = false
             }
+            .launchIn(viewModelScope)
+
+        // Shown results follow the library: a renamed file, a removed folder, a
+        // document that finished indexing. Apart from the pipeline above, because
+        // indexing writes faster than its debounce and would starve the user's own
+        // search. Only while a screen shows the results; coming back refreshes once.
+        // @spec SEARCH-UI-016
+        @OptIn(ExperimentalCoroutinesApi::class)
+        _results.subscriptionCount
+            .map { it > 0 }
+            .distinctUntilChanged()
+            .flatMapLatest { shown ->
+                val visit = Any()
+                if (shown) documentTitleDao.observeSearchSources().map { visit } else emptyFlow()
+            }
+            .atMostEvery(REFRESH_INTERVAL_MS)
+            // Read after the pause, so a large library is not read for every write.
+            .map { visit -> visit to documentTitleDao.searchSources() }
+            .distinctUntilChanged()
+            .onEach { refreshResults() }
             .launchIn(viewModelScope)
 
         // Persist filter changes, skipping the initial default emission
@@ -373,6 +376,48 @@ class SearchViewModel @Inject constructor(
                 safRepository.saveFilterSortOrder(f.sortOrder.name)
             }
             .launchIn(viewModelScope)
+    }
+
+    private suspend fun runSearch(search: Triple<String, SearchFilters, ScorerVariant>): SearchOutcome {
+        val (q, f, v) = search
+        if (q.length < 2) return SearchOutcome.Idle
+        return try {
+            SearchOutcome.Success(searchUseCase(q, f, v))
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            SearchOutcome.Error
+        }
+    }
+
+    private fun show(outcome: SearchOutcome) {
+        when (outcome) {
+            SearchOutcome.Idle -> {
+                _results.value = emptyList()
+                _isTruncated.value = false
+                _searchFailed.value = false
+            }
+            is SearchOutcome.Success -> {
+                _results.value = outcome.output.results
+                _isTruncated.value = outcome.output.isTruncated
+                _searchFailed.value = false
+            }
+            SearchOutcome.Error -> {
+                _results.value = emptyList()
+                _isTruncated.value = false
+                _searchFailed.value = true
+            }
+        }
+    }
+
+    // Runs the shown search again without a loading state. A search the user has
+    // started meanwhile reads the same new data, so its results win; a refresh that
+    // fails leaves the list as it is.
+    // @spec SEARCH-UI-016
+    private suspend fun refreshResults() {
+        _isSearching.first { !it }
+        val search = shownSearch ?: return
+        val outcome = runSearch(search)
+        if (outcome is SearchOutcome.Success && search === shownSearch && !_isSearching.value) show(outcome)
     }
 
     fun onResultSelected(q: String) {
@@ -392,4 +437,17 @@ class SearchViewModel @Inject constructor(
         data class Success(val output: SearchRepository.Output) : SearchOutcome()
         data object Error : SearchOutcome()
     }
+
+    private companion object {
+        const val REFRESH_INTERVAL_MS = 2_000L
+    }
 }
+
+/** The first value at once, then the newest one at most every [intervalMs]: the last
+ *  value of a burst always arrives. */
+// @spec SEARCH-UI-016
+internal fun <T> Flow<T>.atMostEvery(intervalMs: Long): Flow<T> =
+    conflate().transform {
+        emit(it)
+        delay(intervalMs)
+    }

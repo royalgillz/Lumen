@@ -31,7 +31,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import android.widget.Toast
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
@@ -51,10 +53,12 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedTextField
@@ -91,9 +95,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.lumen.app.data.db.dao.FolderStatsRow
 import com.lumen.app.data.db.entity.BookmarkEntity
 import com.lumen.app.data.db.entity.DocumentEntity
@@ -108,7 +115,7 @@ import com.lumen.app.ui.common.quantity
 import com.lumen.app.ui.common.readingProgressLabel
 import com.lumen.app.data.fs.renameTargetFilename
 import com.lumen.app.domain.usecase.RenameDocumentFileUseCase
-import com.lumen.app.ui.theme.Terracotta
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.text.DecimalFormat
 import java.util.concurrent.TimeUnit
@@ -126,7 +133,6 @@ fun LibraryScreen(
     val folders = foldersOrNull.orEmpty()
     val isIndexing by viewModel.isIndexing.collectAsState()
     val lostPermissionFolders by viewModel.lostPermissionFolders.collectAsState()
-    val folderStats by viewModel.folderStats.collectAsState()
     val sortOrder by viewModel.sortOrder.collectAsState()
     val bookmarkCounts by viewModel.bookmarkCounts.collectAsState()
     val customTitles by viewModel.customTitles.collectAsState()
@@ -135,6 +141,9 @@ fun LibraryScreen(
     // against the live list so a vanished document simply closes the dialog.
     // @spec LIB-TTL-010
     var renameTargetUri by rememberSaveable { mutableStateOf<String?>(null) }
+
+    // @spec LIB-CNT-007
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.recheckFolderAccess() }
 
     val snackbarHostState = remember { SnackbarHostState() }
     var gridMode by rememberSaveable { mutableStateOf(true) }
@@ -217,16 +226,21 @@ fun LibraryScreen(
             } else if (folders.isEmpty() && documents.isEmpty()) {
                 LibraryEmptyState(onPick = { folderPickerLauncher.launch(it) })
             } else {
-                IndexHealthCard(
-                    documents = documents,
-                    folderStats = folderStats,
-                    onReindexFolder = { viewModel.reindexFolder(it) },
-                    onOpenDocument = { doc -> onOpenDocument(doc.uri, doc.filename, 0) },
-                    onRetryDocument = { viewModel.retryDocument(it) },
-                )
-
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    if (documents.isNotEmpty()) {
+                    if (documents.isEmpty()) {
+                        item { NothingIndexedState(isIndexing = isIndexing, onIndexNow = { viewModel.indexNow() }) }
+                    } else {
+                        // Part of the list: with many failed files it is taller than the screen.
+                        // @spec LIB-HLTH-001
+                        item(key = "index-health") {
+                            IndexHealthCard(
+                                documents = documents,
+                                folderStats = viewModel.folderStats,
+                                onReindexFolder = { viewModel.reindexFolder(it) },
+                                onOpenDocument = { doc -> onOpenDocument(doc.uri, doc.filename, savedPageOf(doc, lastPages)) },
+                                onRetryDocument = { viewModel.retryDocument(it) },
+                            )
+                        }
                         // @spec LIB-SORT-001
                         val visibleDocuments = sortLibrary(
                             if (bookmarkedOnly) {
@@ -308,7 +322,7 @@ private fun IndexingBottomBar() {
 @Composable
 internal fun IndexHealthCard(
     documents: List<DocumentEntity>,
-    folderStats: List<FolderStatsRow>,
+    folderStats: StateFlow<List<FolderStatsRow>>,
     onReindexFolder: (String) -> Unit,
     onOpenDocument: (DocumentEntity) -> Unit,
     onRetryDocument: (DocumentEntity) -> Unit,
@@ -356,14 +370,14 @@ internal fun IndexHealthCard(
                             Icon(
                                 Icons.Default.Warning,
                                 contentDescription = null,
-                                tint = Terracotta,
+                                tint = MaterialTheme.colorScheme.secondary,
                                 modifier = Modifier.size(14.dp),
                             )
                             Spacer(Modifier.width(4.dp))
                             Text(
                                 text = warning,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = Terracotta,
+                                color = MaterialTheme.colorScheme.secondary,
                             )
                         }
                     }
@@ -376,8 +390,11 @@ internal fun IndexHealthCard(
             }
 
             if (expanded) {
+                // Collected only here: the query reads every page row again on each
+                // write while PDFs are being indexed.
                 // @spec LIB-HLTH-003
-                folderStats.forEach { stat ->
+                val stats by folderStats.collectAsState()
+                stats.forEach { stat ->
                     Spacer(Modifier.height(10.dp))
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Spacer(Modifier.height(10.dp))
@@ -425,7 +442,7 @@ internal fun IndexHealthCard(
                         Icon(
                             imageVector = if (doc.status == DocumentEntity.STATUS_ENCRYPTED) Icons.Default.Lock else Icons.Default.Warning,
                             contentDescription = null,
-                            tint = Terracotta,
+                            tint = MaterialTheme.colorScheme.secondary,
                             modifier = Modifier.size(18.dp),
                         )
                         Column(modifier = Modifier.weight(1f)) {
@@ -448,11 +465,11 @@ internal fun IndexHealthCard(
                         }
                         if (doc.status == DocumentEntity.STATUS_ENCRYPTED) {
                             TextButton(onClick = { onOpenDocument(doc) }) {
-                                Text("Enter password", color = Terracotta, fontWeight = FontWeight.SemiBold)
+                                Text("Enter password", color = MaterialTheme.colorScheme.secondary, fontWeight = FontWeight.SemiBold)
                             }
                         } else {
                             TextButton(onClick = { onRetryDocument(doc) }) {
-                                Text("Retry", color = Terracotta, fontWeight = FontWeight.SemiBold)
+                                Text("Retry", color = MaterialTheme.colorScheme.secondary, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -510,7 +527,7 @@ private fun DocumentRow(
                         Text(
                             text = doc.filename,
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.outline,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.MiddleEllipsis,
                         )
@@ -549,6 +566,7 @@ private fun DocumentRow(
                         Text(
                             "$bookmarkCount",
                             style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.primary,
                         )
                     }
@@ -579,12 +597,6 @@ private fun DocumentGridCard(
     onTap: () -> Unit,
     onLongPress: () -> Unit,
 ) {
-    val statusColor = when (doc.status) {
-        DocumentEntity.STATUS_INDEXED -> MaterialTheme.colorScheme.primary
-        DocumentEntity.STATUS_ERROR -> MaterialTheme.colorScheme.error
-        DocumentEntity.STATUS_ENCRYPTED -> Terracotta
-        else -> MaterialTheme.colorScheme.outline
-    }
     Surface(
         modifier = modifier.combinedClickable(onClick = onTap, onLongClick = onLongPress),
         shape = RoundedCornerShape(12.dp),
@@ -605,13 +617,29 @@ private fun DocumentGridCard(
                         .fillMaxSize()
                         .clip(RoundedCornerShape(8.dp)),
                 )
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .size(8.dp)
-                        .background(statusColor, RoundedCornerShape(20.dp))
-                )
+                // Only a document that is not indexed carries a mark.
+                // @spec LIB-HLTH-006
+                if (doc.status != DocumentEntity.STATUS_INDEXED) {
+                    val (icon, label, color) = when (doc.status) {
+                        DocumentEntity.STATUS_ENCRYPTED ->
+                            Triple(Icons.Default.Lock, "Needs a password", MaterialTheme.colorScheme.secondary)
+                        DocumentEntity.STATUS_ERROR ->
+                            Triple(Icons.Default.Warning, "Indexing failed", MaterialTheme.colorScheme.error)
+                        else ->
+                            Triple(Icons.Default.Schedule, "Not indexed yet", MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Icon(
+                        icon,
+                        contentDescription = label,
+                        tint = color,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f), RoundedCornerShape(4.dp))
+                            .padding(2.dp)
+                            .size(16.dp),
+                    )
+                }
                 if (bookmarkCount > 0) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -631,20 +659,24 @@ private fun DocumentGridCard(
                         Text(
                             "$bookmarkCount",
                             style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.primary,
                         )
                     }
                 }
-                Text(
-                    text = "${doc.pageCount}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(6.dp)
-                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f), RoundedCornerShape(4.dp))
-                        .padding(horizontal = 4.dp, vertical = 1.dp),
-                )
+                if (doc.pageCount > 0) {
+                    Text(
+                        text = "${doc.pageCount}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f), RoundedCornerShape(4.dp))
+                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                    )
+                }
             }
             Spacer(Modifier.height(8.dp))
             Text(
@@ -657,7 +689,7 @@ private fun DocumentGridCard(
                 Text(
                     text = doc.filename,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.outline,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.MiddleEllipsis,
                 )
@@ -681,7 +713,7 @@ private fun statusLabel(doc: DocumentEntity): String {
         DocumentEntity.STATUS_INDEXED -> quantity(doc.pageCount, "page")
         DocumentEntity.STATUS_INDEXING -> "Indexing…"
         DocumentEntity.STATUS_ENCRYPTED -> "Encrypted, cannot index"
-        DocumentEntity.STATUS_ERROR -> "Failed, tap to retry"
+        DocumentEntity.STATUS_ERROR -> "Indexing failed"
         else -> "Pending"
     }
     val indexedAgo = if (doc.status == DocumentEntity.STATUS_INDEXED && doc.indexedAt != null) {
@@ -713,6 +745,7 @@ private fun DocumentDetailSheet(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp)
             .padding(bottom = 32.dp),
     ) {
@@ -727,7 +760,7 @@ private fun DocumentDetailSheet(
             Text(
                 text = doc.filename,
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.outline,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.MiddleEllipsis,
             )
@@ -984,9 +1017,43 @@ internal fun LibraryEmptyState(onPick: (Uri?) -> Unit) {
             Spacer(Modifier.height(16.dp))
             Text("No folders added yet", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(8.dp))
-            Text("Pick a folder full of PDFs to search them offline", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.outline)
+            Text("Pick a folder full of PDFs to search them offline", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(16.dp))
             FolderQuickPickRow(onPick = onPick)
+        }
+    }
+}
+
+/** Folders are connected but the library holds no document: before the first pass, after
+ *  the index was deleted, or when the folders hold no PDFs. */
+// @spec LIB-CNT-004
+@Composable
+internal fun NothingIndexedState(isIndexing: Boolean, onIndexNow: () -> Unit) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp, vertical = 48.dp),
+    ) {
+        Text(
+            if (isIndexing) "Reading your PDFs…" else "Nothing indexed",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            if (isIndexing) {
+                "They appear here as Lumen finds them."
+            } else {
+                "Lumen checks your folders by itself. To start now, tap Index now."
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        if (!isIndexing) {
+            Spacer(Modifier.height(16.dp))
+            Button(onClick = onIndexNow) { Text("Index now") }
         }
     }
 }
@@ -1000,12 +1067,12 @@ internal fun LostAccessBanner(folderCount: Int) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Terracotta.copy(alpha = 0.15f))
+            .background(MaterialTheme.colorScheme.secondary.copy(alpha = 0.15f))
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Icon(Icons.Default.Warning, contentDescription = null, tint = Terracotta, modifier = Modifier.size(18.dp))
+        Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(18.dp))
         // Lost-permission documents stay in the indexed bucket (still
         // searchable); this banner, not the count model, carries the condition.
         // @spec LIB-CNT-005
@@ -1070,9 +1137,13 @@ internal fun RenameDocumentDialog(
                         Switch(
                             checked = renameFile,
                             onCheckedChange = { renameFile = it },
-                            enabled = !fileRename.inFlight &&
-                                gate !is LibraryViewModel.FileRenameGate.Unsupported &&
-                                gate !is LibraryViewModel.FileRenameGate.IndexingRunning,
+                            // Always free to go back to the Lumen-only rename.
+                            // @spec LIB-REN-016
+                            enabled = !fileRename.inFlight && (
+                                renameFile ||
+                                    gate !is LibraryViewModel.FileRenameGate.Unsupported &&
+                                    gate !is LibraryViewModel.FileRenameGate.IndexingRunning
+                                ),
                         )
                     }
                 }
@@ -1157,13 +1228,16 @@ internal fun RenameDocumentDialogHost(
     // starts renames — FileRenameResultEffect in the sheet host delivers.
     val delivery by viewModel.fileRename.collectAsState()
     val inFlight = delivery?.docUri == doc.uri && delivery?.result == null
-    LaunchedEffect(doc.uri) { gate = viewModel.fileRenameGate(doc) }
+    // Asked again when indexing starts or ends, which is what opens and closes the gate.
+    // @spec LIB-REN-016
+    val isIndexing by viewModel.isIndexing.collectAsState()
+    LaunchedEffect(doc.uri, isIndexing) { gate = viewModel.fileRenameGate(doc) }
     val regrantLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
         uri?.let {
             scope.launch {
-                viewModel.addFolderAndWait(it)
+                viewModel.regrantFolder(it)
                 gate = viewModel.fileRenameGate(doc)
             }
         }
@@ -1241,6 +1315,7 @@ internal fun LibraryDocumentSheetHost(
     val selectedDocOcrPages by viewModel.selectedDocOcrPages.collectAsState()
     val selectedDocBookmarks by viewModel.selectedDocBookmarks.collectAsState()
     val customTitles by viewModel.customTitles.collectAsState()
+    val lastPages by viewModel.lastPages.collectAsState()
     // This host outlives the dialog that starts a rename — its scope carries
     // the outcome snackbar past the dialog's unmount.
     val notifyScope = rememberCoroutineScope()
@@ -1252,6 +1327,13 @@ internal fun LibraryDocumentSheetHost(
             notifyScope.launch { snackbarHostState.showSnackbar(message) }
         } else {
             Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+        }
+    }
+    val notice by viewModel.notice.collectAsState()
+    LaunchedEffect(notice) {
+        notice?.let {
+            notify(it)
+            viewModel.consumeNotice()
         }
     }
     // The sheet's selection survives rotation in the ViewModel; the dialog's
@@ -1295,14 +1377,13 @@ internal fun LibraryDocumentSheetHost(
                 ocrPageCount = selectedDocOcrPages,
                 bookmarks = selectedDocBookmarks,
                 onReindex = {
-                    // Re-index THIS document only: reset its status and enqueue a
-                    // non-force pass, which skips unchanged neighbours.
+                    // Re-index THIS document only; the pass skips unchanged neighbours.
                     selectedDocument?.let { viewModel.retryDocument(it) }
                     viewModel.hideDocumentDetail()
                 },
                 onOpenPdf = {
                     val doc = selectedDocument ?: return@DocumentDetailSheet
-                    onOpenDocument(doc.uri, doc.filename, 0)
+                    onOpenDocument(doc.uri, doc.filename, savedPageOf(doc, lastPages))
                     viewModel.hideDocumentDetail()
                 },
                 onOpenAtPage = { page ->
@@ -1316,6 +1397,13 @@ internal fun LibraryDocumentSheetHost(
             )
         }
     }
+}
+
+/** The page "Open PDF" starts at: the saved one, unless the document has become shorter. */
+// @spec LIB-PRG-004
+internal fun savedPageOf(doc: DocumentEntity, lastPages: Map<String, Int>): Int {
+    val saved = (lastPageFor(lastPages, doc.uri) ?: 0).coerceAtLeast(0)
+    return if (doc.pageCount > 0) saved.coerceAtMost(doc.pageCount - 1) else saved
 }
 
 /** The documents list: header with count + sort/bookmark/grid controls, then

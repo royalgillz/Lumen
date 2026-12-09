@@ -78,8 +78,7 @@ class PageTextDaoTest {
 
         val results = search("\"quick brown\"")
 
-        assertEquals(1, results.size)
-        assertEquals("test.pdf", results[0].filename)
+        assertEquals(listOf(pageId), results.map { it.pageId })
     }
 
     @Test
@@ -87,7 +86,7 @@ class PageTextDaoTest {
         val pageId = insertPage(insertDoc("test.pdf"))
         insertText(pageId, "climate report line one\npolicy details line two")
 
-        val results = search("climate* AND policy*")
+        val results = search("climate* policy*")
 
         assertEquals(1, results.size)
     }
@@ -125,19 +124,22 @@ class PageTextDaoTest {
 
     @Test
     fun search_acrossMultipleDocuments() = runTest {
-        val pageId1 = insertPage(insertDoc("alpha.pdf"))
-        val pageId2 = insertPage(insertDoc("beta.pdf"))
+        val docId1 = insertDoc("alpha.pdf")
+        val docId2 = insertDoc("beta.pdf")
+        val pageId1 = insertPage(docId1)
+        val pageId2 = insertPage(docId2)
         insertText(pageId1, "machine learning algorithms")
         insertText(pageId2, "machine learning models")
 
         val results = search("\"machine learning\"")
 
         assertEquals(2, results.size)
-        assertEquals(setOf("alpha.pdf", "beta.pdf"), results.map { it.filename }.toSet())
+        assertEquals(setOf(docId1, docId2), results.map { it.docId }.toSet())
     }
 
+    // @spec SEARCH-RANK-010
     @Test
-    fun search_respectsLimit() = runTest {
+    fun search_pastTheLimit_keepsTheNewestPages() = runTest {
         val docId = insertDoc("big.pdf")
         repeat(10) { i ->
             val pageId = insertPage(docId, pageNumber = i)
@@ -146,13 +148,14 @@ class PageTextDaoTest {
 
         val results = search("\"repeated phrase\"", limit = 5)
 
-        assertEquals(5, results.size)
+        assertEquals(listOf(9, 8, 7, 6, 5), results.map { it.pageNumber })
     }
 
     @Test
     fun search_folderFilter_appliesBeforeLimit() = runTest {
         val pageA = insertPage(insertDoc("a.pdf", treeUri = "content://tree/A"))
-        val pageB = insertPage(insertDoc("b.pdf", treeUri = "content://tree/B"))
+        val docB = insertDoc("b.pdf", treeUri = "content://tree/B")
+        val pageB = insertPage(docB)
         insertText(pageA, "shared term")
         insertText(pageB, "shared term")
 
@@ -166,7 +169,7 @@ class PageTextDaoTest {
         )
 
         assertEquals(1, results.size)
-        assertEquals("b.pdf", results[0].filename)
+        assertEquals(docB, results[0].docId)
     }
 
     @Test

@@ -33,6 +33,7 @@ object DatabaseModule {
                 LumenDatabase.MIGRATION_12_13,
                 LumenDatabase.MIGRATION_13_14,
                 LumenDatabase.MIGRATION_14_15,
+                LumenDatabase.MIGRATION_15_16,
             )
             .fallbackToDestructiveMigration(true)
             .addCallback(object : RoomDatabase.Callback() {

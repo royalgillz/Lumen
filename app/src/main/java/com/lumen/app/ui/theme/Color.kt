@@ -6,8 +6,8 @@ import androidx.compose.ui.graphics.Color
 val ForestGreen = Color(0xFF2A4D3A)
 val ForestGreenDark = Color(0xFF9DC2A8)
 
-// Brand / chrome accent — Terracotta
-val Terracotta = Color(0xFFC76B47)
+// Brand / chrome accent — Terracotta, dark enough to be read as small text
+val Terracotta = Color(0xFF944525)
 val TerracottaDark = Color(0xFFE89B7B)
 
 // Highlighter accent — used for keyword/snippet highlights only (reads as a marker pen)

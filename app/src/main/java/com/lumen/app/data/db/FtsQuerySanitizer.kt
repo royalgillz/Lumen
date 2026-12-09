@@ -41,10 +41,15 @@ object FtsQuerySanitizer {
         return phrases
             .distinctBy { phrase -> phrase.joinToString(" ") { NormalizedMatcher.indexFold(it) } }
             .joinToString(" ") { phrase ->
-                if (phrase.size == 1) "${phrase[0]}*"
-                else phrase.joinToString(" ", prefix = "\"", postfix = "\"") { "$it*" }
+                if (phrase.size == 1) prefixTerm(phrase[0])
+                else phrase.joinToString(" ", prefix = "\"", postfix = "\"") { prefixTerm(it) }
             }
     }
+
+    // A star after the last part of R&D or C++ would match every word starting with it.
+    // @spec SEARCH-QRY-012
+    private fun prefixTerm(token: String): String =
+        if (NormalizedMatcher.termsOf(token).lastOrNull()?.exact == true) token else "$token*"
 
     /**
      * The query as a list of normalized phrases: each balanced double-quoted

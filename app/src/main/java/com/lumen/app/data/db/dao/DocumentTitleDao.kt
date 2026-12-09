@@ -22,6 +22,31 @@ interface DocumentTitleDao {
     @Query("SELECT * FROM document_titles")
     fun observeAll(): Flow<List<DocumentTitleEntity>>
 
+    /**
+     * Emits after every write to a table that search results are built from. The
+     * number means nothing and may repeat: a rename changes no count.
+     */
+    // @spec SEARCH-UI-016
+    @Query(
+        "SELECT (SELECT COUNT(*) FROM documents) + (SELECT COUNT(*) FROM document_titles) + " +
+            "(SELECT COUNT(*) FROM bookmarks)"
+    )
+    fun observeSearchSources(): Flow<Int>
+
+    /**
+     * All that a search reads about documents, titles and notes, one line per row. Equal
+     * after a write that changes no result, like the indexer's own bookkeeping.
+     */
+    // @spec SEARCH-UI-016
+    @Query(
+        "SELECT d.id || ' ' || d.uri || ' ' || d.status || ' ' || COALESCE(d.indexedAt, 0) || ' ' || " +
+            "d.filename || ' ' || COALESCE(d.derivedTitle, '') || ' ' || COALESCE(t.title, '') " +
+            "FROM documents d LEFT JOIN document_titles t ON t.docUri = d.uri " +
+            "UNION ALL SELECT id || ' ' || docUri || ' ' || pageNumber || ' ' || note " +
+            "FROM bookmarks WHERE note != ''"
+    )
+    suspend fun searchSources(): List<String>
+
     @Query("SELECT * FROM document_titles")
     suspend fun getAll(): List<DocumentTitleEntity>
 

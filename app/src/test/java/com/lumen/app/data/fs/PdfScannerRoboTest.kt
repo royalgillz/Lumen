@@ -6,6 +6,7 @@ import android.content.Context
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.Environment
 import android.provider.DocumentsContract
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
@@ -16,6 +17,8 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowEnvironment
+import java.io.File
 
 /**
  * A null children cursor is a dead/unavailable provider, not an empty
@@ -77,7 +80,57 @@ class PdfScannerRoboTest {
         assertEquals(listOf("a.pdf", "b.pdf"), found.map { it.filename }.sorted())
     }
 
+    // @spec LIB-DUP-002
+    @Test
+    fun skippedFolders_areLeftOut_withEverythingInThem() {
+        FakeDocsProvider.responses["root"] = {
+            cursorOf(
+                row("a.pdf", "a.pdf", "application/pdf", 123L, 10L),
+                row("sub", "Sub", DocumentsContract.Document.MIME_TYPE_DIR, 0L, 0L),
+            )
+        }
+        FakeDocsProvider.responses["sub"] = {
+            cursorOf(row("b.pdf", "b.pdf", "application/pdf", 456L, 20L))
+        }
+
+        val found = scanner.scanTree(treeUri, skip = listOf(DocumentsContract.buildTreeDocumentUri(AUTHORITY, "sub")))
+
+        assertEquals(listOf("a.pdf"), found.map { it.filename })
+    }
+
+    // The system storage provider answers null for a folder that is gone.
+    // @spec LIB-IDX-014
+    @Test
+    fun folderDeletedFromInternalStorage_scansAsEmpty() {
+        val tree = storageTree("primary:Reports")
+        ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED)
+
+        assertEquals(emptyList<PdfFile>(), scanner.scanTree(tree))
+
+        val folder = File(Environment.getExternalStorageDirectory(), "Reports").apply { mkdirs() }
+        assertThrows("the folder is there, the provider is not", ScanFailedException::class.java) {
+            scanner.scanTree(tree)
+        }
+        folder.delete()
+        ShadowEnvironment.setExternalStorageState(Environment.MEDIA_UNMOUNTED)
+        assertThrows(ScanFailedException::class.java) { scanner.scanTree(tree) }
+    }
+
+    // @spec LIB-IDX-014
+    @Test
+    fun missingSdCard_isNeverADeletedFolder() {
+        ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED)
+        assertThrows(ScanFailedException::class.java) {
+            scanner.scanTree(storageTree("1A2B-3C4D:Reports"))
+        }
+    }
+
     // -- fixture plumbing ---------------------------------------------------
+
+    private fun storageTree(id: String): Uri {
+        Robolectric.setupContentProvider(FakeDocsProvider::class.java, ExternalAccessOffers.EXTERNAL_STORAGE_AUTHORITY)
+        return DocumentsContract.buildTreeDocumentUri(ExternalAccessOffers.EXTERNAL_STORAGE_AUTHORITY, id)
+    }
 
     private fun row(docId: String, name: String, mime: String, modified: Long, size: Long) =
         arrayOf<Any>(docId, name, mime, modified, size)

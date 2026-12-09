@@ -1,10 +1,12 @@
 package com.lumen.app.data.repository
 
+import com.lumen.app.data.text.NormalizedMatcher
 import com.lumen.app.domain.model.ScorerVariant
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.ln
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Parsed FTS4 matchinfo('pcnalx') blob: the exact badge total and the BM25
@@ -20,7 +22,7 @@ data class MatchStats(
     val phraseDf: IntArray,
     /** n — rows in the FTS table. */
     val rowCount: Int,
-    /** a[0] — average tokens per row (integer-truncated by SQLite). */
+    /** a[0] — average tokens per row (a whole number from SQLite). */
     val avgTokens: Double,
     /** l[0] — tokens on this page. */
     val docTokens: Int,
@@ -42,6 +44,10 @@ internal object SearchRanking {
     const val BM25_K1 = 1.2
     const val BM25_B = 0.75
     const val NAME_PHRASE_BOOST = 20.0
+
+    /** Per unit of a phrase's IDF; BM25 itself gives a phrase at most k1 + 1 = 2.2
+     *  of these, so a name match always outweighs the same word in the text. */
+    const val NAME_BOOST_PER_IDF = 5.0
 
     /**
      * Parse an FTS4 matchinfo blob in 'pcnalx' format (sections in
@@ -95,33 +101,70 @@ internal object SearchRanking {
      */
     // @spec SEARCH-RANK-001, SEARCH-RANK-005
     fun bm25(stats: MatchStats): Double {
-        val n = stats.rowCount.coerceAtLeast(1).toDouble()
         val avg = if (stats.avgTokens > 0.0) stats.avgTokens else 1.0
         val lenNorm = 1.0 - BM25_B + BM25_B * (stats.docTokens.toDouble() / avg)
         var score = 0.0
         for (i in stats.phraseTf.indices) {
             val tf = stats.phraseTf[i].toDouble()
             if (tf <= 0.0) continue
-            val df = stats.phraseDf[i].toDouble()
-            val idf = max(ln((n - df + 0.5) / (df + 0.5)), 0.0)
-            score += idf * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * lenNorm)
+            score += idf(stats, i) * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * lenNorm)
         }
         return score
     }
 
+    private fun idf(stats: MatchStats, phrase: Int): Double {
+        val n = stats.rowCount.coerceAtLeast(1).toDouble()
+        val df = stats.phraseDf[phrase].toDouble()
+        return max(ln((n - df + 0.5) / (df + 0.5)), 0.0)
+    }
+
     /**
-     * A content row's relevance score under the given variant, plus
-     * +[NAME_PHRASE_BOOST] per query phrase matching the document's name or
-     * custom title — identical across variants, so switching scorers never
-     * changes what a name match is worth relative to itself.
+     * What one query phrase in the document's name is worth: up to
+     * [NAME_PHRASE_BOOST], less the more pages contain it, so "of" in a name counts
+     * for next to nothing. [ftsPhrases] are the phrase's positions in [stats]: a
+     * word with a symbol in it ("R&D") is several, and its rarest part decides.
+     */
+    // @spec SEARCH-RANK-006
+    fun nameBoost(stats: MatchStats?, ftsPhrases: IntRange): Double {
+        if (ftsPhrases.isEmpty()) return 0.0
+        if (stats == null || ftsPhrases.last > stats.phraseDf.lastIndex) return NAME_PHRASE_BOOST
+        return min(NAME_PHRASE_BOOST, NAME_BOOST_PER_IDF * ftsPhrases.maxOf { idf(stats, it) })
+    }
+
+    /**
+     * Whether [phrase] earns a name boost from one of [names] (folded). Stricter
+     * than the filename lane, which finds letters anywhere: a word must start a word
+     * of the name, and one of 1-2 letters ("of", "F1") must be the whole word.
+     */
+    // @spec SEARCH-RANK-006
+    fun boostsName(names: List<String>, phrase: List<String>): Boolean = names.any { name ->
+        if (phrase.size == 1) startsWordIn(name, phrase[0]) else NormalizedMatcher.containsAdjacent(name, phrase)
+    }
+
+    private fun startsWordIn(name: String, token: String): Boolean {
+        var at = name.indexOf(token)
+        while (at >= 0) {
+            val end = at + token.length
+            val startsWord = at == 0 || !name[at - 1].isLetterOrDigit()
+            val endsWord = end == name.length || !name[end].isLetterOrDigit()
+            if (startsWord && (endsWord || token.length > 2)) return true
+            at = name.indexOf(token, at + 1)
+        }
+        return false
+    }
+
+    /**
+     * A content row's relevance score under the given variant, plus its
+     * document's [nameBoost] — identical across variants, so switching scorers
+     * never changes what a name match is worth relative to itself.
      */
     // @spec SEARCH-RANK-006, SEARCH-RANK-007
-    fun score(stats: MatchStats?, nameMatchingPhrases: Int, variant: ScorerVariant): Double {
+    fun score(stats: MatchStats?, nameBoost: Double, variant: ScorerVariant): Double {
         val base = when (variant) {
             ScorerVariant.CURRENT -> (stats?.totalHits ?: 0).toDouble()
             ScorerVariant.BM25 -> stats?.let { bm25(it) } ?: 0.0
         }
-        return base + nameMatchingPhrases * NAME_PHRASE_BOOST
+        return base + nameBoost
     }
 
     /**

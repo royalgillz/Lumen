@@ -19,10 +19,10 @@ import com.lumen.app.data.repository.LibraryRepository
 import com.lumen.app.di.ApplicationScope
 import com.lumen.app.domain.usecase.AddFolderUseCase
 import com.lumen.app.domain.usecase.RenameDocumentFileUseCase
+import com.lumen.app.ui.common.folderDisplayName
 import com.lumen.app.worker.IndexWorker
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -32,7 +32,6 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -69,12 +68,18 @@ class LibraryViewModel @Inject constructor(
         .map { infos -> infos.any { !it.state.isFinished } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
-    // flowOn: hasPermissionFor hits the content resolver's persisted-permission
-    // list — keep that off the main thread the stateIn collector runs on.
-    val lostPermissionFolders: StateFlow<Set<Uri>> = libraryRepository.folders
-        .map { uris -> uris.filter { !libraryRepository.hasPermissionFor(it) }.toSet() }
-        .flowOn(Dispatchers.IO)
+    val lostPermissionFolders: StateFlow<Set<Uri>> = libraryRepository.lostPermissionFolders
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+
+    fun recheckFolderAccess() = libraryRepository.recheckFolderAccess()
+
+    private val _notice = MutableStateFlow<String?>(null)
+    /** A message for the user; shown and consumed by the document-sheet host. */
+    val notice: StateFlow<String?> = _notice.asStateFlow()
+
+    fun consumeNotice() {
+        _notice.value = null
+    }
 
     // Per-folder index-health numbers (files · pages · OCR pages) for the card.
     val folderStats: StateFlow<List<FolderStatsRow>> = documentDao.observeFolderStats()
@@ -102,6 +107,14 @@ class LibraryViewModel @Inject constructor(
             ExistingWorkPolicy.REPLACE,
             IndexWorker.buildRequest(parsed, force = true),
         )
+    }
+
+    /** "Index now" on an empty library: reads every folder. */
+    // @spec LIB-CNT-004
+    fun indexNow() {
+        viewModelScope.launch {
+            libraryRepository.folders.first().forEach { reindexFolder(it.toString()) }
+        }
     }
 
     // Document detail sheet
@@ -241,27 +254,55 @@ class LibraryViewModel @Inject constructor(
     }
 
     fun addFolder(treeUri: Uri) {
-        viewModelScope.launch { addFolderUseCase(treeUri) }
+        viewModelScope.launch { addFolderAndWait(treeUri) }
     }
 
-    /** Awaitable add, for flows that must re-check grants right after (the
-     *  rename dialog's re-grant path). */
-    suspend fun addFolderAndWait(treeUri: Uri) = addFolderUseCase(treeUri)
+    /** Awaitable add, for flows that go on once the folder is there. False when a library
+     *  folder already contains it; the user is told so. */
+    // @spec LIB-DUP-001
+    suspend fun addFolderAndWait(treeUri: Uri): Boolean {
+        val parent = addFolderUseCase(treeUri) ?: return true
+        _notice.value = alreadyIncludedMessage(treeUri, parent)
+        return false
+    }
 
+    /** The rename dialog's re-grant. A folder Lumen can already read only gains write
+     *  access, so there is nothing new to index. */
+    // @spec LIB-REN-016
+    suspend fun regrantFolder(treeUri: Uri) {
+        if (treeUri in libraryRepository.folders.first() && libraryRepository.hasPermissionFor(treeUri)) {
+            libraryRepository.addFolder(treeUri)
+        } else {
+            addFolderAndWait(treeUri)
+        }
+    }
+
+    // @spec LIB-IDX-010, LIB-IDX-016
     fun retryDocument(doc: DocumentEntity) {
         viewModelScope.launch {
+            val folder = doc.treeUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
             val (name, request) = when {
-                doc.treeUri.isNotBlank() ->
-                    "index_${doc.treeUri}" to IndexWorker.buildRequest(Uri.parse(doc.treeUri))
-                doc.ephemeralExpiresAt != null ->
-                    "index_external_${doc.uri}" to IndexWorker.buildExternalRequest(Uri.parse(doc.uri), doc.filename)
-                // Nothing would ever read it again, so leave what it has.
-                else -> return@launch
+                folder != null && libraryRepository.hasPermissionFor(folder) ->
+                    "index_$folder" to IndexWorker.buildRequest(folder, force = true, onlyDocUri = doc.uri)
+                doc.ephemeralExpiresAt != null && safRepository.hasPersistedRead(Uri.parse(doc.uri)) ->
+                    "index_external_${doc.uri}" to
+                        IndexWorker.buildExternalRequest(Uri.parse(doc.uri), doc.filename, force = true)
+                // Nothing could read it again, so it keeps what it has.
+                else -> {
+                    _notice.value = "Lumen can't read this file now. Add its folder again, then try once more."
+                    return@launch
+                }
             }
-            libraryRepository.requestReindex(doc.id)
+            // One that is indexed stays searchable until the pass starts on it.
+            if (documentDao.getById(doc.id)?.status != DocumentEntity.STATUS_INDEXED) {
+                libraryRepository.requestReindex(doc.id)
+            }
             // After a running pass, not dropped in its favour: that pass has already
             // decided which files it will read.
             workManager.enqueueUniqueWork(name, ExistingWorkPolicy.APPEND_OR_REPLACE, request)
         }
     }
 }
+
+internal fun alreadyIncludedMessage(folder: Uri, parent: Uri): String =
+    "“${folderDisplayName(folder)}” is already in your library, inside “${folderDisplayName(parent)}”."

@@ -11,7 +11,6 @@ import com.lumen.app.domain.usecase.AddFolderUseCase
 import com.lumen.app.worker.IndexWorker
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
@@ -26,8 +25,11 @@ class OnboardingViewModel @Inject constructor(
     private val safRepository: SafRepository,
     @ApplicationScope private val appScope: CoroutineScope,
 ) : ViewModel() {
-    private val _selectedFolder = MutableStateFlow<Uri?>(null)
-    val selectedFolder: StateFlow<Uri?> = _selectedFolder
+    /** The folders already added. Read from storage, so a pick outlives Skip
+     *  and process death. */
+    // @spec NAV-022
+    val folders: StateFlow<Set<Uri>> = safRepository.folderUris
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
 
     val isIndexing: StateFlow<Boolean> = workManager
         .getWorkInfosByTagFlow("index")
@@ -48,19 +50,12 @@ class OnboardingViewModel @Inject constructor(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
-    fun setSelectedFolder(uri: Uri) {
-        _selectedFolder.value = uri
-    }
-
     // Application scope, not viewModelScope: finishing onboarding navigates with
     // popUpTo(inclusive), which clears this ViewModel and would cancel the folder
     // add / DataStore write mid-flight — the user's first folder silently vanished.
-    fun addFolderAndStartIndexing(onDone: () -> Unit = {}) {
-        val folder = _selectedFolder.value ?: return
-        appScope.launch {
-            addFolderUseCase(folder)
-            onDone()
-        }
+    // @spec NAV-022
+    fun addFolder(uri: Uri) {
+        appScope.launch { addFolderUseCase(uri) }
     }
 
     fun markDone() {

@@ -1,0 +1,224 @@
+package com.lumen.app.worker
+
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.content.Context
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import androidx.work.ForegroundUpdater
+import androidx.work.ListenableWorker
+import androidx.work.OneTimeWorkRequest
+import androidx.work.ProgressUpdater
+import androidx.work.WorkerFactory
+import androidx.work.WorkerParameters
+import androidx.work.impl.utils.taskexecutor.WorkManagerTaskExecutor
+import com.google.common.util.concurrent.ListenableFuture
+import com.lumen.app.data.db.LumenDatabase
+import com.lumen.app.data.db.entity.DocumentEntity
+import com.lumen.app.data.fs.PdfScanner
+import com.lumen.app.data.fs.SafRepository
+import com.lumen.app.data.pdf.PdfTextExtractor
+import com.lumen.app.data.repository.InMemoryPreferences
+import com.lumen.app.data.repository.LibraryRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+import java.io.FileNotFoundException
+import java.util.UUID
+import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.EmptyCoroutineContext
+
+/** Whole passes over a fake folder with two files and one subfolder. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class IndexWorkerTest {
+
+    private val context = ApplicationProvider.getApplicationContext<Context>()
+    private lateinit var db: LumenDatabase
+    private lateinit var library: LibraryRepository
+
+    private val folder = DocumentsContract.buildTreeDocumentUri(AUTHORITY, "vol:Docs")
+    private val inner = DocumentsContract.buildTreeDocumentUri(AUTHORITY, "vol:Docs/Work")
+    private val a = file(folder, "vol:Docs/a.pdf")
+    private val b = file(folder, "vol:Docs/b.pdf")
+    private val c = file(folder, "vol:Docs/Work/c.pdf")
+
+    private val read = mutableListOf<String>()
+    private var onRead: suspend (String) -> Unit = {}
+
+    @Before
+    fun open() {
+        Robolectric.setupContentProvider(FakeFolder::class.java, AUTHORITY)
+        db = Room.inMemoryDatabaseBuilder(context, LumenDatabase::class.java).allowMainThreadQueries().build()
+        library = LibraryRepository(SafRepository(context, InMemoryPreferences()), db.documentDao())
+        runBlocking { library.addFolder(folder) }
+    }
+
+    @After
+    fun close() {
+        FakeFolder.unplugged = false
+        db.close()
+    }
+
+    // @spec LIB-IDX-016
+    @Test
+    fun reindexingOneDocument_readsOnlyThatOne() {
+        run(IndexWorker.buildRequest(folder))
+        assertEquals(setOf(a, b, c), read.toSet())
+
+        read.clear()
+        onRead = { assertEquals("searchable until its turn", DocumentEntity.STATUS_INDEXED, status(b)) }
+        run(IndexWorker.buildRequest(folder, force = true, onlyDocUri = a))
+
+        assertEquals(listOf(a), read)
+        assertEquals(DocumentEntity.STATUS_INDEXED, status(a))
+    }
+
+    // @spec LIB-DUP-002, LIB-DUP-003
+    @Test
+    fun folderInsideTheLibraryFolder_isReadOnce_andComesBackWhenItIsRemoved() {
+        runBlocking { library.addFolder(inner) }
+        run(IndexWorker.buildRequest(folder))
+        run(IndexWorker.buildRequest(inner))
+        assertEquals(listOf(a, b, file(inner, "vol:Docs/Work/c.pdf")).sorted(), read.sorted())
+
+        runBlocking { library.removeFolder(inner) }
+        run(IndexWorker.buildRequest(folder))
+
+        assertEquals(setOf(a, b, c), uris())
+        assertEquals("its text moved along", 3, read.size)
+    }
+
+    // @spec LIB-IDX-007
+    @Test
+    fun indexedFileThatCannotBeOpened_keepsItsText() {
+        run(IndexWorker.buildRequest(folder))
+        read.clear()
+        FakeFolder.unplugged = true
+
+        run(IndexWorker.buildRequest(folder, force = true))
+
+        assertEquals(emptyList<String>(), read)
+        assertEquals(DocumentEntity.STATUS_INDEXED, status(a))
+        assertEquals(1, runBlocking { db.pageTextDao().countForDocument(db.documentDao().getByUri(a)!!.id) })
+    }
+
+    // @spec LIB-IDX-015
+    @Test
+    fun removingTheFolderDuringAPass_leavesNoDocumentBehind() {
+        onRead = { uri ->
+            library.removeFolder(folder)
+            // The write that was already under way when the folder went.
+            db.documentDao().upsert(DocumentEntity(uri = uri, filename = "a.pdf", treeUri = folder.toString()))
+            throw CancellationException("cancelled")
+        }
+
+        assertThrows(CancellationException::class.java) { run(IndexWorker.buildRequest(folder)) }
+
+        assertEquals(emptySet<String>(), uris())
+    }
+
+    private fun file(tree: Uri, id: String) = DocumentsContract.buildDocumentUriUsingTree(tree, id).toString()
+
+    private fun status(uri: String) = runBlocking { db.documentDao().getByUri(uri)?.status }
+
+    private fun uris() = runBlocking { db.documentDao().observeAll().first().map { it.uri }.toSet() }
+
+    private fun run(request: OneTimeWorkRequest) = runBlocking {
+        val indexer = DocumentIndexer(
+            database = db,
+            extractText = { uri, _, _, onPage ->
+                read += uri.toString()
+                onRead(uri.toString())
+                onPage(0, "Enough text of its own to be a page that needs no recognition at all.")
+                PdfTextExtractor.Outcome.Done(null, null)
+            },
+            readPages = { _, _, _ -> true },
+            turn = Mutex(),
+        )
+        val direct = Executor { it.run() }
+        val params = WorkerParameters(
+            UUID.randomUUID(), request.workSpec.input, emptyList(), WorkerParameters.RuntimeExtras(), 0, 0,
+            direct, EmptyCoroutineContext, WorkManagerTaskExecutor(direct),
+            NoFactory,
+            ProgressUpdater { _, _, _ -> Done }, ForegroundUpdater { _, _, _ -> Done },
+        )
+        IndexWorker(context, params, PdfScanner(context), indexer, db.documentDao(), library).doWork()
+    }
+
+    private object NoFactory : WorkerFactory() {
+        override fun createWorker(
+            appContext: Context, workerClassName: String, workerParameters: WorkerParameters,
+        ): ListenableWorker? = null
+    }
+
+    private object Done : ListenableFuture<Void?> {
+        override fun cancel(mayInterruptIfRunning: Boolean) = false
+        override fun isCancelled() = false
+        override fun isDone() = true
+        override fun get(): Void? = null
+        override fun get(timeout: Long, unit: TimeUnit): Void? = null
+        override fun addListener(listener: Runnable, executor: Executor) = executor.execute(listener)
+    }
+
+    class FakeFolder : ContentProvider() {
+        override fun onCreate() = true
+
+        override fun query(
+            uri: Uri, projection: Array<String>?, selection: String?, selectionArgs: Array<String>?, sortOrder: String?,
+        ): Cursor {
+            val cursor = MatrixCursor(
+                arrayOf(
+                    Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
+                    Document.COLUMN_LAST_MODIFIED, Document.COLUMN_SIZE,
+                )
+            )
+            when (DocumentsContract.getDocumentId(uri)) {
+                "vol:Docs" -> {
+                    cursor.addRow(arrayOf<Any>("vol:Docs/a.pdf", "a.pdf", "application/pdf", 1L, 1L))
+                    cursor.addRow(arrayOf<Any>("vol:Docs/b.pdf", "b.pdf", "application/pdf", 1L, 1L))
+                    cursor.addRow(arrayOf<Any>("vol:Docs/Work", "Work", Document.MIME_TYPE_DIR, 1L, 0L))
+                }
+                "vol:Docs/Work" ->
+                    cursor.addRow(arrayOf<Any>("vol:Docs/Work/c.pdf", "c.pdf", "application/pdf", 1L, 1L))
+            }
+            return cursor
+        }
+
+        override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+            if (unplugged) throw FileNotFoundException()
+            return ParcelFileDescriptor.open(File.createTempFile("folder", ".pdf"), ParcelFileDescriptor.MODE_READ_ONLY)
+        }
+
+        override fun getType(uri: Uri): String? = null
+        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<String>?) = 0
+        override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<String>?) = 0
+
+        companion object {
+            var unplugged = false
+        }
+    }
+
+    private companion object {
+        const val AUTHORITY = "com.lumen.test.folder"
+    }
+}

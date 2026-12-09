@@ -10,9 +10,21 @@ import java.text.Normalizer
  * single span — mirroring the FTS4 phrase term the sanitizer emits. Every
  * user-visible match — snippet spans, viewer highlight rects, in-document
  * search — comes from this matcher, so the surfaces agree.
+ *
+ * A symbol inside a word ("R&D", "C++") splits it into parts, and FTS4 extends
+ * only the part its `*` touches: see [Term.exact].
  */
 // @spec SEARCH-MATCH-001, SEARCH-MATCH-002, SEARCH-MATCH-003, SEARCH-MATCH-005
 object NormalizedMatcher {
+
+    /**
+     * One folded query term. An [exact] one must be a whole word of the text, the
+     * rest may also be the start of a longer word. Exact are the parts of a word
+     * with a symbol in it that a symbol follows, and its one-letter parts: "C++"
+     * must not find every word that starts with c.
+     */
+    // @spec SEARCH-QRY-012
+    data class Term(val text: String, val exact: Boolean)
 
     /**
      * Spans (indices into [original]) of every occurrence of every phrase of
@@ -58,20 +70,21 @@ object NormalizedMatcher {
      * Folded phrases of [rawQuery]: each quoted segment is one multi-token
      * phrase (adjacency required); each unquoted token a singleton phrase.
      */
-    fun phrasesOf(rawQuery: String): List<List<String>> {
-        val phrases = mutableListOf<List<String>>()
+    fun phrasesOf(rawQuery: String): List<List<Term>> {
+        val phrases = mutableListOf<List<Term>>()
         for (segment in QueryQuotes.segments(rawQuery)) {
-            val tokens = scanTokens(segment.text)
-            if (tokens.isEmpty()) continue
-            if (segment.quoted) phrases.add(tokens)
-            else tokens.forEach { phrases.add(listOf(it)) }
+            val terms = termsOf(segment.text)
+            if (terms.isEmpty()) continue
+            if (segment.quoted) phrases.add(terms)
+            else terms.forEach { phrases.add(listOf(it)) }
         }
         return phrases.distinct()
     }
 
-    /** Folded tokens of [rawQuery], tokenized exactly as text is scanned.
+    /** The words of [rawQuery], each one a query of its own for [findMatches].
      *  Flat: quotes act as plain separators here. */
-    fun tokensOf(rawQuery: String): List<String> = scanTokens(rawQuery).distinct()
+    fun tokensOf(rawQuery: String): List<String> =
+        TextNormalizer.normalize(rawQuery).split(WORD_BREAK).filter { termsOf(it).isNotEmpty() }.distinct()
 
     /**
      * Filename-lane phrase test: whether [tokens] appear adjacently in the
@@ -88,42 +101,51 @@ object NormalizedMatcher {
         return Regex(pattern).containsMatchIn(target)
     }
 
-    /** Tokens of [s] in order, duplicates preserved (a quoted phrase may
+    /** Terms of [query] in order, duplicates preserved (a quoted phrase may
      *  legitimately repeat a word). */
-    private fun scanTokens(s: String): List<String> {
-        val tokens = mutableListOf<String>()
-        val current = StringBuilder()
-        var i = 0
-        while (i < s.length) {
-            val len = spanLengthAt(s, i)
-            when (kindAt(s, i)) {
-                Kind.TOKEN -> current.append(fold(s[i]))
-                Kind.SEPARATOR -> if (current.isNotEmpty()) {
-                    tokens.add(current.toString()); current.clear()
+    // @spec SEARCH-QRY-012
+    fun termsOf(query: String): List<Term> =
+        TextNormalizer.normalize(query).split(WORD_BREAK).flatMap { word ->
+            val parts = mutableListOf<String>()
+            val current = StringBuilder()
+            var hasSymbol = false
+            var endsWithSymbol = false
+            for (i in word.indices) {
+                when (kindAt(word, i)) {
+                    Kind.TOKEN -> {
+                        current.append(fold(word[i]))
+                        endsWithSymbol = false
+                    }
+                    Kind.SEPARATOR -> {
+                        if (current.isNotEmpty()) parts.add(current.toString())
+                        current.clear()
+                        hasSymbol = true
+                        endsWithSymbol = true
+                    }
+                    Kind.TRANSPARENT -> Unit
                 }
-                Kind.TRANSPARENT -> Unit
             }
-            i += len
+            if (current.isNotEmpty()) parts.add(current.toString())
+            parts.mapIndexed { i, part ->
+                Term(part, exact = hasSymbol && (part.length == 1 || i < parts.lastIndex || endsWithSymbol))
+            }
         }
-        if (current.isNotEmpty()) tokens.add(current.toString())
-        return tokens
-    }
 
     /**
-     * Matches the tokens of [phrase] as consecutive text tokens starting at
+     * Matches the terms of [phrase] as consecutive text tokens starting at
      * [start] (which must be a token start), each token-start anchored and
-     * prefix extended — mirroring an FTS4 phrase of prefix terms. Whitespace
+     * prefix extended unless exact — mirroring the FTS4 phrase. Whitespace
      * and deleted punctuation between the words are tolerated; an intervening
      * word is not, and neither is a merged token ("invoice-4471" normalizes
      * to ONE indexed token, so the phrase "invoice 4471" does not match it —
      * exactly as FTS scores it). Returns the inclusive end index of the last
      * token's match, or null.
      */
-    private fun matchPhraseAt(original: String, start: Int, phrase: List<String>): Int? {
+    private fun matchPhraseAt(original: String, start: Int, phrase: List<Term>): Int? {
         var i = start
         var end = -1
-        for ((index, token) in phrase.withIndex()) {
-            end = matchAt(original, i, token) ?: return null
+        for ((index, term) in phrase.withIndex()) {
+            end = matchAt(original, i, term) ?: return null
             if (index == phrase.lastIndex) break
             // Advance to the start of the NEXT text token: token characters
             // seen before any separator continue the current normalized token
@@ -142,7 +164,7 @@ object NormalizedMatcher {
     }
 
     /** First-occurrence-only scan of [phrase] over [original]. */
-    private fun hasPhrase(original: String, phrase: List<String>): Boolean {
+    private fun hasPhrase(original: String, phrase: List<Term>): Boolean {
         var i = 0
         var prevWasTokenChar = false
         while (i < original.length) {
@@ -159,10 +181,11 @@ object NormalizedMatcher {
     }
 
     /**
-     * Matches [token] anchored at [start] (which must be a token character),
-     * extending by prefix. Returns the inclusive end index, or null.
+     * Matches [term] anchored at [start] (which must be a token character),
+     * extending by prefix unless exact. Returns the inclusive end index, or null.
      */
-    private fun matchAt(original: String, start: Int, token: String): Int? {
+    private fun matchAt(original: String, start: Int, term: Term): Int? {
+        val token = term.text
         var i = start
         var k = 0
         while (k < token.length) {
@@ -182,8 +205,16 @@ object NormalizedMatcher {
                 }
             }
         }
-        return i - 1
+        val end = i - 1
+        if (term.exact) {
+            while (i < original.length && kindAt(original, i) == Kind.TRANSPARENT) i += spanLengthAt(original, i)
+            if (i < original.length && kindAt(original, i) == Kind.TOKEN) return null
+        }
+        return end
     }
+
+    /** What FtsQuerySanitizer splits a query on; every other symbol stays in its word. */
+    private val WORD_BREAK = Regex("""[\s"*()^/]+""")
 
     private enum class Kind { TOKEN, TRANSPARENT, SEPARATOR }
 

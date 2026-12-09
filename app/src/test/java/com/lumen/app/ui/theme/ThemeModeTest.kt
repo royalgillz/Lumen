@@ -1,5 +1,6 @@
 package com.lumen.app.ui.theme
 
+import android.app.UiModeManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -30,6 +31,16 @@ class ThemeModeTest {
         assertFalse(resolveDarkTheme(ThemeMode.LIGHT, systemDark = false))
         assertTrue(resolveDarkTheme(ThemeMode.DARK, systemDark = false))
         assertTrue(resolveDarkTheme(ThemeMode.DARK, systemDark = true))
+    }
+
+    // Light must be stated, not left to the system: a Light user on a dark phone
+    // would otherwise start on a dark screen.
+    // @spec SET-APPEAR-005
+    @Test
+    fun launchScreen_followsTheChoice() {
+        assertEquals(UiModeManager.MODE_NIGHT_NO, systemNightModeFor(ThemeMode.LIGHT))
+        assertEquals(UiModeManager.MODE_NIGHT_YES, systemNightModeFor(ThemeMode.DARK))
+        assertEquals(UiModeManager.MODE_NIGHT_AUTO, systemNightModeFor(ThemeMode.SYSTEM))
     }
 
     // @spec SET-APPEAR-003

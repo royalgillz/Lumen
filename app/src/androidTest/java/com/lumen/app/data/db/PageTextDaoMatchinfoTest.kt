@@ -67,10 +67,11 @@ class PageTextDaoMatchinfoTest {
     @Test
     fun searchPages_blob_carries_exact_pcnalx_stats() = runTest {
         val d = doc("a.pdf")
-        // Corpus: 3 rows, token counts 3 / 1 / 4 → n=3, a = (3+1+4)/3 = 2 (integer-truncated).
+        // Corpus: 3 rows, token counts 3 / 1 / 5 → n=3, a = 9/3 = 3. A whole average on
+        // purpose: SQLite builds differ in whether they round or truncate it.
         page(d, 0, "alpha beta alpha")
         page(d, 1, "alpha")
-        page(d, 2, "gamma delta epsilon zeta")
+        page(d, 2, "gamma delta epsilon zeta eta")
 
         val rows = search("alpha*").sortedBy { it.pageNumber }
         assertEquals(2, rows.size)
@@ -79,7 +80,7 @@ class PageTextDaoMatchinfoTest {
         assertNotNull("blob must parse as 'pcnalx'", p0)
         assertEquals(2, p0!!.totalHits)          // "alpha" twice on page 0 — exact badge
         assertEquals(3, p0.rowCount)             // n = all FTS rows, not just matches
-        assertEquals(2.0, p0.avgTokens, 0.0)     // a, integer-truncated by SQLite
+        assertEquals(3.0, p0.avgTokens, 0.0)     // a
         assertEquals(3, p0.docTokens)            // l for page 0
         assertEquals(listOf(2), p0.phraseTf.toList())
         assertEquals(listOf(2), p0.phraseDf.toList()) // df: 2 rows contain "alpha"

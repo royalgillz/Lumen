@@ -8,6 +8,8 @@ import com.lumen.app.data.db.dao.DocumentDao
 import com.lumen.app.data.db.dao.NoteSearchRow
 import com.lumen.app.data.db.dao.PageSearchRow
 import com.lumen.app.data.db.dao.PageTextDao
+import com.lumen.app.data.db.dao.SearchDocumentRow
+import com.lumen.app.data.db.entity.DocumentEntity
 import com.lumen.app.data.text.NormalizedMatcher
 import com.lumen.app.data.text.SnippetBuilder
 import com.lumen.app.data.text.TextNormalizer
@@ -36,7 +38,7 @@ class SearchRepository @Inject constructor(
      * matching PAGE, with every query token somewhere on that page (line breaks
      * don't matter). Relevance is computed from FTS4 matchinfo (SearchRanking —
      * BM25 or the legacy hit count, per [variant]) plus a boost when the
-     * filename also contains query tokens.
+     * document's name also contains query words.
      *
      * The whole body runs on the compute dispatcher: blob parsing, scoring,
      * sorting, and snippet building are CPU work; Room only takes the SQL
@@ -62,49 +64,117 @@ class SearchRepository @Inject constructor(
 
         val minIndexedAt = filters.indexedWithin.cutoffMillis()
 
+        // Everything a row shows about its document. One read per search: there are
+        // far fewer documents than matching pages.
+        val documents = pageTextDao.searchDocuments(
+            filterByFolder = if (filterByFolder) 1 else 0,
+            treeUris = selectedTreeUris,
+            minIndexedAt = minIndexedAt,
+        )
+        val documentsById = documents.associateBy { it.id }
+
+        // Every match, not a sample: the sort below must see the page it would put
+        // first, whenever that page was indexed.
+        // @spec SEARCH-RANK-010
         val rows = pageTextDao.searchPages(
             query = sanitizedQuery,
             filterByFolder = if (filterByFolder) 1 else 0,
             treeUris = selectedTreeUris,
             ocrOnly = if (filters.ocrOnly) 1 else 0,
             minIndexedAt = minIndexedAt,
-            limit = CANDIDATE_LIMIT + 1,
+            limit = MATCH_LIMIT + 1,
         )
-        val contentTruncated = rows.size > CANDIDATE_LIMIT
-        val candidates = if (contentTruncated) rows.take(CANDIDATE_LIMIT) else rows
+        val contentTruncated = rows.size > MATCH_LIMIT
 
         // Filename matching shares content search's definition of "matches":
         // the query parses through the same FtsQuerySanitizer path as the
         // MATCH expression (so "802.11b/g" splits identically and quoted
         // phrases group identically in both lanes), and both sides pass
-        // through TextNormalizer, so "I20" finds "I-20.pdf". The extension is
+        // through TextNormalizer and the index's own folding, so "I20" finds
+        // "I-20.pdf" and "resume" finds "Résumé.pdf". The extension is
         // stripped first — merging name and extension would let "pdf" match
         // every file and create boundary artifacts ("20p").
-        // @spec SEARCH-QRY-006, SEARCH-QRY-011
+        // @spec SEARCH-QRY-006, SEARCH-QRY-011, SEARCH-QRY-014
         val queryPhrases = FtsQuerySanitizer.parsePhrases(rawQuery)
-            .map { phrase -> phrase.map { it.lowercase() } }
+            .map { phrase -> phrase.map { NormalizedMatcher.indexFold(it) } }
             .distinct()
+
+        // Which matchinfo phrases each query phrase became: FTS4 makes one phrase
+        // of a quoted segment and one of every part of a word.
+        var ftsPhraseCount = 0
+        val ftsPhrases = queryPhrases.map { phrase ->
+            val first = ftsPhraseCount
+            ftsPhraseCount += if (phrase.size == 1) NormalizedMatcher.termsOf(phrase[0]).size else 1
+            first until ftsPhraseCount
+        }
+
+        // matchinfo is parsed once per row and reused for both the relevance score
+        // and the per-result hitCount — badge and ranking can never disagree.
+        // A quoted phrase is ONE matchinfo phrase, so it counts once per adjacent
+        // occurrence, never once per word.
+        // @spec SEARCH-CNT-002, SEARCH-RANK-002
+        val nameBoosts = HashMap<Long, Double>()
+        val contentHits = rows.take(MATCH_LIMIT).mapNotNull { page ->
+            val document = documentsById[page.docId] ?: return@mapNotNull null
+            val stats = SearchRanking.parse(page.matchInfo)
+            // How many pages contain a phrase is the same in every row, so one row's
+            // stats serve the whole document.
+            // @spec SEARCH-RANK-006
+            val nameBoost = nameBoosts.getOrPut(document.id) {
+                val names = nameBoostTargets(document)
+                queryPhrases.indices.sumOf { i ->
+                    if (SearchRanking.boostsName(names, queryPhrases[i])) {
+                        SearchRanking.nameBoost(stats, ftsPhrases[i])
+                    } else {
+                        0.0
+                    }
+                }
+            }
+            val rank = RankedRow(
+                score = SearchRanking.score(stats, nameBoost, variant),
+                rawHits = stats?.totalHits ?: 0,
+                filename = document.filename,
+                pageNumber = page.pageNumber,
+            )
+            ContentHit(page, document, rank)
+        }
+
+        // @spec SEARCH-RANK-001, SEARCH-RANK-003
+        val contentSorted = when (filters.sortOrder) {
+            SortOrder.RELEVANCE -> contentHits
+                .sortedWith(compareBy(SearchRanking.orderComparator()) { it.rank })
+            SortOrder.FILENAME -> contentHits
+                .sortedWith(compareBy({ it.document.filename.lowercase() }, { it.page.pageNumber }))
+            SortOrder.MOST_RECENT -> contentHits
+                .sortedWith(
+                    compareByDescending<ContentHit> { it.document.indexedAt ?: 0L }
+                        .thenBy { it.page.pageNumber }
+                )
+        }
+        val contentShown = contentSorted.take(RESULT_LIMIT)
 
         // Filename search complements content search. Skip when OCR-only filter is
         // active. Token matching runs in Kotlin because SQLite's lower() is
         // ASCII-only and instr() would force contiguous-phrase semantics; here each
-        // token may appear anywhere in the (locale-aware lowercased) basename,
-        // while a quoted phrase must appear adjacently.
+        // token may appear anywhere in the folded basename, while a quoted phrase
+        // must appear adjacently.
         // @spec SEARCH-QRY-004
-        val filenameRows = if (filters.ocrOnly || queryPhrases.isEmpty()) {
+        val filenameMatches = if (filters.ocrOnly || queryPhrases.isEmpty()) {
             emptyList()
         } else {
-            documentDao.indexedFilenameRows(
-                filterByFolder = if (filterByFolder) 1 else 0,
-                treeUris = selectedTreeUris,
-                minIndexedAt = minIndexedAt,
-            )
-                .filter { row ->
-                    val targets = nameMatchTargets(row.filename, row.customTitle)
+            // Only the pages that stay in the list however many filename and note rows
+            // come before them.
+            val shownDocIds = contentShown.take(RESULT_LIMIT - FILENAME_LEAD_LIMIT - NOTE_MATCH_LIMIT)
+                .mapTo(HashSet()) { it.document.id }
+            documents.filter { row ->
+                row.id !in shownDocIds && nameMatchTargets(row).let { targets ->
                     queryPhrases.all { phrase -> targets.any { nameContains(it, phrase) } }
                 }
-                .filter { row -> candidates.none { it.docId == row.id } }
-                .take(FILENAME_MATCH_LIMIT)
+            }
+        }
+        val filenameSorted = when (filters.sortOrder) {
+            SortOrder.RELEVANCE, SortOrder.FILENAME -> filenameMatches.sortedBy { it.filename.lowercase() }
+            SortOrder.MOST_RECENT -> filenameMatches.sortedByDescending { it.indexedAt ?: 0L }
         }
 
         // Bookmark notes live outside both FTS tables; they get the same
@@ -112,7 +182,7 @@ class SearchRepository @Inject constructor(
         // notes are prose like page text, not identifiers like filenames — so a
         // quoted phrase stays adjacent here too.
         // @spec SEARCH-NOTE-001
-        val noteRows = if (filters.ocrOnly || queryPhrases.isEmpty()) {
+        val noteMatches = if (filters.ocrOnly || queryPhrases.isEmpty()) {
             emptyList()
         } else {
             bookmarkDao.noteSearchRows(
@@ -121,51 +191,11 @@ class SearchRepository @Inject constructor(
                 minIndexedAt = minIndexedAt,
             )
                 .filter { row -> NormalizedMatcher.matchesAllPhrases(row.note, rawQuery) }
-                .take(NOTE_MATCH_LIMIT)
-        }
-
-        // matchinfo is parsed once per row and reused for both the relevance score
-        // and the per-result hitCount — badge and ranking can never disagree.
-        // A quoted phrase is ONE matchinfo phrase, so it counts once per adjacent
-        // occurrence, never once per word.
-        // @spec SEARCH-CNT-002, SEARCH-RANK-002
-        val rowsWithStats = candidates.map { it to SearchRanking.parse(it.matchInfo) }
-        val rowsWithHits = rowsWithStats.map { (row, stats) -> row to (stats?.totalHits ?: 0) }
-
-        // @spec SEARCH-RANK-001, SEARCH-RANK-003
-        val contentSorted = when (filters.sortOrder) {
-            SortOrder.RELEVANCE -> {
-                val order = SearchRanking.orderComparator()
-                rowsWithStats
-                    .map { (row, stats) ->
-                        val rawHits = stats?.totalHits ?: 0
-                        val ranked = RankedRow(
-                            score = SearchRanking.score(stats, nameMatchingPhrases(row, queryPhrases), variant),
-                            rawHits = rawHits,
-                            filename = row.filename,
-                            pageNumber = row.pageNumber,
-                        )
-                        Triple(row, rawHits, ranked)
-                    }
-                    .sortedWith(compareBy(order) { it.third })
-                    .map { it.first to it.second }
-            }
-            SortOrder.FILENAME -> rowsWithHits
-                .sortedWith(compareBy({ it.first.filename.lowercase() }, { it.first.pageNumber }))
-            SortOrder.MOST_RECENT -> rowsWithHits
-                .sortedWith(
-                    compareByDescending<Pair<PageSearchRow, Int>> { it.first.indexedAt ?: 0L }
-                        .thenBy { it.first.pageNumber }
-                )
-        }
-        val filenameSorted = when (filters.sortOrder) {
-            SortOrder.RELEVANCE, SortOrder.FILENAME -> filenameRows.sortedBy { it.filename.lowercase() }
-            SortOrder.MOST_RECENT -> filenameRows.sortedByDescending { it.indexedAt ?: 0L }
         }
         val noteSorted = when (filters.sortOrder) {
             SortOrder.RELEVANCE, SortOrder.FILENAME ->
-                noteRows.sortedWith(compareBy({ it.filename.lowercase() }, { it.pageNumber }))
-            SortOrder.MOST_RECENT -> noteRows
+                noteMatches.sortedWith(compareBy({ it.filename.lowercase() }, { it.pageNumber }))
+            SortOrder.MOST_RECENT -> noteMatches
                 .sortedWith(
                     compareByDescending<NoteSearchRow> { it.indexedAt ?: 0L }
                         .thenBy { it.pageNumber }
@@ -174,29 +204,33 @@ class SearchRepository @Inject constructor(
 
         // Filename matches go first: when the query names a document, that document
         // is almost always what the user wants, and appending them after content
-        // matches let the 200-row cap silently drop them.
+        // matches let the 200-row cap silently drop them. Only the first few,
+        // though: a name shared by hundreds of files ("Scan_…") must leave room for
+        // the pages that contain the word, and the rest of them follow those.
+        // @spec SEARCH-QRY-015
+        val filenameRows = filenameSorted.take(RESULT_LIMIT).map { row ->
+            SearchResult(
+                // Negative synthetic IDs prevent key collisions with page IDs.
+                lineId = -row.id,
+                docId = row.id,
+                uri = row.uri,
+                filename = row.filename,
+                displayTitle = DocumentTitles.displayTitle(row.customTitle, row.derivedTitle, row.filename),
+                pageNumber = 0,
+                lineNumber = 0,
+                snippet = filenameMatchText(row.status),
+                isOcr = false,
+                folderName = treeUriToFolderName(row.treeUri),
+                isFilenameMatch = true,
+            )
+        }
         val combined = buildList {
-            addAll(filenameSorted.map { row ->
-                SearchResult(
-                    // Negative synthetic IDs prevent key collisions with page IDs.
-                    lineId = -row.id,
-                    docId = row.id,
-                    uri = row.uri,
-                    filename = row.filename,
-                    displayTitle = DocumentTitles.displayTitle(row.customTitle, row.derivedTitle, row.filename),
-                    pageNumber = 0,
-                    lineNumber = 0,
-                    snippet = "Filename matches your query.",
-                    isOcr = false,
-                    folderName = treeUriToFolderName(row.treeUri),
-                    isFilenameMatch = true,
-                )
-            })
+            addAll(filenameRows.take(FILENAME_LEAD_LIMIT))
             // Note matches rank between the lanes: a note is the user's own
             // annotation — more intentional than body text — but a document
             // named by the query is still the strongest signal.
             // @spec SEARCH-NOTE-002, SEARCH-NOTE-003
-            addAll(noteSorted.map { row ->
+            addAll(noteSorted.take(NOTE_MATCH_LIMIT).map { row ->
                 val spans = NormalizedMatcher.findMatches(row.note, rawQuery)
                 val snippet = SnippetBuilder.build(row.note, spans)
                 SearchResult(
@@ -216,31 +250,35 @@ class SearchRepository @Inject constructor(
                     isNoteMatch = true,
                 )
             })
-            addAll(contentSorted.map { (row, hits) ->
+            addAll(contentShown.map { (page, document, rank) ->
                 SearchResult(
                     // Page-granularity results: the stable row key is the page id.
-                    lineId = row.pageId,
-                    docId = row.docId,
-                    uri = row.uri,
-                    filename = row.filename,
-                    displayTitle = DocumentTitles.displayTitle(row.customTitle, row.derivedTitle, row.filename),
-                    pageNumber = row.pageNumber,
+                    lineId = page.pageId,
+                    docId = document.id,
+                    uri = document.uri,
+                    filename = document.filename,
+                    displayTitle = DocumentTitles.displayTitle(
+                        document.customTitle, document.derivedTitle, document.filename,
+                    ),
+                    pageNumber = page.pageNumber,
                     lineNumber = 0,
                     snippet = "", // filled from original text below, displayed rows only
-                    isOcr = row.isOcr,
-                    folderName = treeUriToFolderName(row.treeUri),
+                    isOcr = page.isOcr,
+                    folderName = treeUriToFolderName(document.treeUri),
                     isFilenameMatch = false,
                     // The viewer computes exact rects itself and starts at the first
                     // occurrence — a per-line rank could never index token rects
                     // reliably (a line with two hits is one FTS row).
                     occurrenceOnPage = 0,
-                    hitCount = hits,
+                    hitCount = rank.rawHits,
                 )
             })
+            addAll(filenameRows.drop(FILENAME_LEAD_LIMIT))
         }
 
-        val truncated = contentTruncated || combined.size > RESULT_LIMIT
         val results = buildSnippets(combined.take(RESULT_LIMIT), rawQuery)
+        val truncated = contentTruncated ||
+            contentSorted.size + filenameSorted.size + noteSorted.size > results.size
         return@withContext Output(results, truncated)
     }
 
@@ -274,13 +312,21 @@ class SearchRepository @Inject constructor(
     suspend fun searchPagesInDocument(sanitizedQuery: String, docUri: String): List<Int> =
         pageTextDao.searchPagesInDocument(sanitizedQuery, docUri)
 
-    /** How many query phrases also appear in the document's name (basename or
-     *  custom title) — the input to SearchRanking's name boost. */
-    // @spec SEARCH-RANK-006
-    private fun nameMatchingPhrases(row: PageSearchRow, queryPhrases: List<List<String>>): Int {
-        if (queryPhrases.isEmpty()) return 0
-        val targets = nameMatchTargets(row.filename, row.customTitle)
-        return queryPhrases.count { phrase -> targets.any { nameContains(it, phrase) } }
+    /** A matching page with its document and its place under RELEVANCE. */
+    private data class ContentHit(
+        val page: PageSearchRow,
+        val document: SearchDocumentRow,
+        val rank: RankedRow,
+    )
+
+    /** The second line of a filename row. When the text of the file is not in the
+     *  index it says why, because no other search can find the file. */
+    // @spec SEARCH-QRY-013
+    private fun filenameMatchText(status: String): String = when (status) {
+        DocumentEntity.STATUS_INDEXED -> "Filename matches your query."
+        DocumentEntity.STATUS_ENCRYPTED -> "Filename matches your query. Needs a password."
+        DocumentEntity.STATUS_ERROR -> "Filename matches your query. Its text could not be read."
+        else -> "Filename matches your query. Not indexed yet."
     }
 
     /** One phrase against one name target: single tokens keep the lane's
@@ -291,24 +337,36 @@ class SearchRepository @Inject constructor(
         else NormalizedMatcher.containsAdjacent(target, phrase)
 
     /** The document-name match targets of SEARCH-QRY-004: the extension-stripped
-     *  normalized basename, plus the normalized custom title when one exists.
+     *  normalized basename, plus the normalized custom title when one exists,
+     *  folded as the index folds text.
      *  Derived titles are not matched — they come from indexed page text. */
-    private fun nameMatchTargets(filename: String, customTitle: String?): List<String> =
-        listOfNotNull(
-            TextNormalizer.normalize(filename.substringBeforeLast('.')).lowercase(),
-            customTitle?.let { TextNormalizer.normalize(it).lowercase() }?.takeIf { it.isNotEmpty() },
-        )
+    // @spec SEARCH-QRY-014
+    private fun nameMatchTargets(row: SearchDocumentRow): List<String> =
+        listOfNotNull(row.filename.substringBeforeLast('.'), row.customTitle)
+            .map { NormalizedMatcher.indexFold(TextNormalizer.normalize(it)) }
+            .filter { it.isNotEmpty() }
+
+    /** The name-boost targets: those, and the same names with the punctuation that
+     *  normalization deletes as spaces, so "lease" starts a word of "2024-lease.pdf". */
+    // @spec SEARCH-RANK-006
+    private fun nameBoostTargets(row: SearchDocumentRow): List<String> =
+        nameMatchTargets(row) + listOfNotNull(row.filename.substringBeforeLast('.'), row.customTitle).map { name ->
+            NormalizedMatcher.indexFold(
+                name.map { if (TextNormalizer.isDeleted(it)) ' ' else it }.joinToString("")
+            )
+        }
 
     private companion object {
         /** Final result-list cap. */
         const val RESULT_LIMIT = 200
 
-        /** Candidate pool ranked in memory. Larger than the result cap so ranking
-         *  has slack; fetched in rowid order (no alphabetical bias). */
-        const val CANDIDATE_LIMIT = 600
+        /** Most matching pages ranked per keystroke: about 1 MB, and few enough rows
+         *  for one cursor window (a second one runs the whole query again). Only a
+         *  word on more pages than this loses any, the ones indexed longest ago. */
+        const val MATCH_LIMIT = 10_000
 
-        /** Cap on filename-match rows, applied after token filtering in Kotlin. */
-        const val FILENAME_MATCH_LIMIT = 200
+        /** How many filename-match rows come before the notes and pages. */
+        const val FILENAME_LEAD_LIMIT = 50
 
         /** Cap on note-match rows: notes are few, and a runaway match set must
          *  not crowd content rows out of the shared result cap. */

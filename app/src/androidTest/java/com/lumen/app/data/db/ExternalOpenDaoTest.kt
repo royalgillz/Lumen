@@ -118,9 +118,11 @@ class ExternalOpenDaoTest {
     // @spec SEARCH-UI-004
     @Test
     fun observeRecent_ordersByLastOpenedDescending() = runTest {
-        db.externalOpenDao().recordOpen(open("older.pdf", 10))
-        db.externalOpenDao().recordOpen(open("newest.pdf", 30))
-        db.externalOpenDao().recordOpen(open("mid.pdf", 20))
+        // upsert, not recordOpen: that one restamps an open that looks older than
+        // the newest row (LIB-REC-008).
+        db.externalOpenDao().upsert(open("older.pdf", 10))
+        db.externalOpenDao().upsert(open("newest.pdf", 30))
+        db.externalOpenDao().upsert(open("mid.pdf", 20))
 
         assertEquals(
             listOf("newest.pdf", "mid.pdf", "older.pdf"),
