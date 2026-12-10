@@ -3,6 +3,7 @@ package com.lumen.app.ui.viewer
 import android.app.Application
 import android.graphics.RectF
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.WorkManager
@@ -11,15 +12,20 @@ import com.lumen.app.data.db.entity.DocumentEntity
 import com.lumen.app.data.db.entity.PageEntity
 import com.lumen.app.data.db.entity.PageTextEntity
 import com.lumen.app.data.fs.SafRepository
+import com.lumen.app.data.ocr.NormWord
 import com.lumen.app.data.pdf.PdfHighlighter
+import com.lumen.app.data.repository.LibraryRepository
 import com.lumen.app.data.repository.SearchRepository
 import com.lumen.app.data.text.NormalizedMatcher
+import com.lumen.app.domain.usecase.ExternalDocuments
 import com.lumen.app.domain.usecase.IndexExternalDocumentUseCase
+import com.lumen.app.domain.usecase.IndexLibraryUseCase
 import com.lumen.app.domain.usecase.KeepExternalAccessUseCase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -55,7 +61,9 @@ class InDocumentSearchTest {
                 File.createTempFile("viewer", ".preferences_pb").also { it.delete() }
             },
         )
-        val indexExternal = IndexExternalDocumentUseCase(WorkManager.getInstance(app), db.documentDao())
+        val work = WorkManager.getInstance(app)
+        val indexExternal = IndexExternalDocumentUseCase(work, db.documentDao())
+        val external = ExternalDocuments(app, db.documentDao(), db.externalOpenDao(), saf, work)
         viewModel = PdfViewerViewModel(
             app,
             PdfHighlighter(app),
@@ -68,8 +76,10 @@ class InDocumentSearchTest {
             db.bookmarkDao(),
             indexExternal,
             KeepExternalAccessUseCase(
-                app, db, db.externalOpenDao(), db.documentDao(), db.documentTitleDao(), db.renameDao(), saf, indexExternal,
+                app, db, db.externalOpenDao(), db.documentDao(), saf, indexExternal, external,
+                IndexLibraryUseCase(LibraryRepository(saf, db.documentDao()), work),
             ),
+            external,
             appScope,
         )
         runBlocking {
@@ -86,6 +96,9 @@ class InDocumentSearchTest {
 
     @After
     fun tearDown() {
+        // A search still reading a closed database fails whichever test runs next.
+        viewModel.viewModelScope.cancel()
+        await("the searches end") { viewModel.viewModelScope.coroutineContext.job.isCompleted }
         appScope.cancel()
         db.close()
     }
@@ -121,6 +134,20 @@ class InDocumentSearchTest {
                 .map { (word, line) -> MuPdfPageRenderer.WordBox(word, RectF(), line) },
         )
         assertTrue(NormalizedMatcher.matchesAllPhrases(text, "\"of international law\""))
+    }
+
+    // @spec VIEW-MATCH-002
+    @Test
+    fun onAScannedPage_aPhraseIsHighlightedOnlyAsAWhole() {
+        fun found(query: String, vararg boxes: String) =
+            ocrOccurrences(boxes.map { NormWord(it, 0f, 0f, 1f, 1f) }, query).map { hit -> hit.map { it.text } }
+
+        val page = arrayOf("Smith,J.", "January", "Smith", "J.", "John", "F-1")
+        assertEquals(listOf(listOf("Smith,J."), listOf("Smith", "J.")), found("Smith,J", *page))
+        assertEquals(listOf(listOf("Smith,J."), listOf("Smith")), found("smith", *page))
+        assertEquals(listOf(listOf("John"), listOf("F-1")), found("f1 john", *page))
+        assertEquals(listOf(listOf("Smith", "J.")), found("smith \"smith j\"", "Smith", "J."))
+        assertEquals(listOf(listOf("visa/visas")), found("visa", "visa/visas", "advisa"))
     }
 
     // @spec VIEW-MATCH-006

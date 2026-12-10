@@ -7,12 +7,14 @@ import com.lumen.app.data.db.dao.DocumentDao
 import com.lumen.app.data.db.dao.ExternalOpenDao
 import com.lumen.app.data.db.dao.PageTextDao
 import com.lumen.app.data.fs.SafRepository
+import com.lumen.app.data.repository.SearchTextUpgrade
 import com.lumen.app.domain.model.DocumentTitles
 import com.lumen.app.domain.model.ExternalOpensGate
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.withLock
+import com.lumen.app.domain.usecase.ExternalDocuments
 import com.lumen.app.domain.usecase.IndexLibraryUseCase
 import com.lumen.app.ui.navigation.NavLayoutMode
 import com.lumen.app.ui.navigation.startDestinationFor
@@ -36,6 +38,8 @@ class MainViewModel @Inject constructor(
     private val documentDao: DocumentDao,
     private val pageTextDao: PageTextDao,
     private val externalOpenDao: ExternalOpenDao,
+    private val externalDocuments: ExternalDocuments,
+    private val searchTextUpgrade: SearchTextUpgrade,
 ) : ViewModel() {
 
     // null = still loading from DataStore; UI waits before composing anything.
@@ -76,13 +80,11 @@ class MainViewModel @Inject constructor(
     }
 
     init {
-        // Ephemeral TTL sweep: externally-opened documents indexed under the
-        // rolling 7-day window (LIB-EXT-004) purge here once per app start,
-        // alongside the other startup passes — a cheap no-op when nothing has
-        // expired. Bookmarks and reading positions are exempt by construction.
+        // PDFs from other apps leave 7 days after their last opening (LIB-EXT-004); a
+        // cheap no-op when none has expired. Bookmarks and reading positions stay.
         // @spec LIB-EXT-015
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { documentDao.purgeExpiredEphemeral(System.currentTimeMillis()) }
+            runCatching { externalDocuments.forgetExpired(System.currentTimeMillis()) }
         }
 
         // Orphaned-grant hygiene: a process death between keep-access's
@@ -99,9 +101,7 @@ class MainViewModel @Inject constructor(
                     safRepository.persistedDocGrantUris().forEach { uri ->
                         val referenced = externalOpenDao.getByUri(uri) != null ||
                             documentDao.getByUri(uri) != null
-                        if (!referenced) synchronized(grantsTakenThisProcess) {
-                            if (uri !in grantsTakenThisProcess) safRepository.releasePersistedRead(uri)
-                        }
+                        if (!referenced) safRepository.releaseOrphanedRead(uri)
                     }
                 }
             }
@@ -130,6 +130,10 @@ class MainViewModel @Inject constructor(
                 }
             }
         }
+
+        // Stops on a full disk; the next start goes on from the saved page.
+        // @spec SEARCH-IDX-003
+        viewModelScope.launch(Dispatchers.IO + logFailure) { searchTextUpgrade.run() }
     }
 
     // Re-enqueue indexing for all saved folders at most once per 6 hours.
@@ -151,14 +155,9 @@ class MainViewModel @Inject constructor(
     /** Persistable read grant for an external VIEW-intent PDF, when offered. */
     // @spec LIB-REC-004, LIB-EXT-020
     fun takePersistableReadIfOffered(uri: android.net.Uri, intentFlags: Int) =
-        synchronized(grantsTakenThisProcess) {
-            grantsTakenThisProcess += uri.toString()
-            safRepository.takePersistableReadIfOffered(uri, intentFlags)
-        }
+        safRepository.takePersistableReadIfOffered(uri, intentFlags)
 
     private companion object {
-        // Process-wide: every new activity in the process starts another sweep.
-        val grantsTakenThisProcess = mutableSetOf<String>()
         const val AUTO_RESCAN_INTERVAL_MS = 6 * 60 * 60 * 1000L
     }
 }

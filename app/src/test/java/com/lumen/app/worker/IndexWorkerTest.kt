@@ -19,6 +19,7 @@ import androidx.work.WorkerFactory
 import androidx.work.WorkerParameters
 import androidx.work.impl.utils.taskexecutor.WorkManagerTaskExecutor
 import com.google.common.util.concurrent.ListenableFuture
+import com.lumen.app.WorkManagerRule
 import com.lumen.app.data.db.LumenDatabase
 import com.lumen.app.data.db.entity.DocumentEntity
 import com.lumen.app.data.fs.PdfScanner
@@ -26,6 +27,7 @@ import com.lumen.app.data.fs.SafRepository
 import com.lumen.app.data.pdf.PdfTextExtractor
 import com.lumen.app.data.repository.InMemoryPreferences
 import com.lumen.app.data.repository.LibraryRepository
+import com.lumen.app.domain.usecase.ExternalDocuments
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -34,6 +36,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -54,6 +57,10 @@ class IndexWorkerTest {
     private val context = ApplicationProvider.getApplicationContext<Context>()
     private lateinit var db: LumenDatabase
     private lateinit var library: LibraryRepository
+    private lateinit var external: ExternalDocuments
+
+    @get:Rule
+    val work = WorkManagerRule()
 
     private val folder = DocumentsContract.buildTreeDocumentUri(AUTHORITY, "vol:Docs")
     private val inner = DocumentsContract.buildTreeDocumentUri(AUTHORITY, "vol:Docs/Work")
@@ -68,7 +75,9 @@ class IndexWorkerTest {
     fun open() {
         Robolectric.setupContentProvider(FakeFolder::class.java, AUTHORITY)
         db = Room.inMemoryDatabaseBuilder(context, LumenDatabase::class.java).allowMainThreadQueries().build()
-        library = LibraryRepository(SafRepository(context, InMemoryPreferences()), db.documentDao())
+        val saf = SafRepository(context, InMemoryPreferences())
+        library = LibraryRepository(saf, db.documentDao())
+        external = ExternalDocuments(context, db.documentDao(), db.externalOpenDao(), saf, work.workManager)
         runBlocking { library.addFolder(folder) }
     }
 
@@ -136,6 +145,26 @@ class IndexWorkerTest {
         assertEquals(emptySet<String>(), uris())
     }
 
+    // @spec LIB-EXT-022
+    @Test
+    fun keptPdf_whoseFolderIsAdded_isLeftToTheFolder() {
+        val kept = DocumentsContract.buildDocumentUri(AUTHORITY, "vol:Docs/a.pdf").toString()
+        runBlocking {
+            db.documentDao().upsert(
+                DocumentEntity(
+                    uri = kept, filename = "a.pdf", status = DocumentEntity.STATUS_INDEXED,
+                    ephemeralExpiresAt = Long.MAX_VALUE,
+                )
+            )
+        }
+        onRead = { assertEquals("searchable until then", DocumentEntity.STATUS_INDEXED, status(kept)) }
+
+        run(IndexWorker.buildRequest(folder))
+
+        assertEquals(null, status(kept))
+        assertEquals(DocumentEntity.STATUS_INDEXED, status(a))
+    }
+
     private fun file(tree: Uri, id: String) = DocumentsContract.buildDocumentUriUsingTree(tree, id).toString()
 
     private fun status(uri: String) = runBlocking { db.documentDao().getByUri(uri)?.status }
@@ -161,7 +190,7 @@ class IndexWorkerTest {
             NoFactory,
             ProgressUpdater { _, _, _ -> Done }, ForegroundUpdater { _, _, _ -> Done },
         )
-        IndexWorker(context, params, PdfScanner(context), indexer, db.documentDao(), library).doWork()
+        IndexWorker(context, params, PdfScanner(context), indexer, db.documentDao(), library, external).doWork()
     }
 
     private object NoFactory : WorkerFactory() {

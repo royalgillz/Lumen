@@ -90,14 +90,12 @@ class SearchRepository @Inject constructor(
         // the query parses through the same FtsQuerySanitizer path as the
         // MATCH expression (so "802.11b/g" splits identically and quoted
         // phrases group identically in both lanes), and both sides pass
-        // through TextNormalizer and the index's own folding, so "I20" finds
+        // through TextNormalizer, so "I20" finds
         // "I-20.pdf" and "resume" finds "Résumé.pdf". The extension is
         // stripped first — merging name and extension would let "pdf" match
         // every file and create boundary artifacts ("20p").
         // @spec SEARCH-QRY-006, SEARCH-QRY-011, SEARCH-QRY-014
-        val queryPhrases = FtsQuerySanitizer.parsePhrases(rawQuery)
-            .map { phrase -> phrase.map { NormalizedMatcher.indexFold(it) } }
-            .distinct()
+        val queryPhrases = FtsQuerySanitizer.parsePhrases(rawQuery).distinct()
 
         // Which matchinfo phrases each query phrase became: FTS4 makes one phrase
         // of a quoted segment and one of every part of a word.
@@ -220,7 +218,7 @@ class SearchRepository @Inject constructor(
                 lineNumber = 0,
                 snippet = filenameMatchText(row.status),
                 isOcr = false,
-                folderName = treeUriToFolderName(row.treeUri),
+                folderName = treeUriToFolderName(row.treeUri, row.uri),
                 isFilenameMatch = true,
             )
         }
@@ -246,7 +244,7 @@ class SearchRepository @Inject constructor(
                     snippet = snippet.text,
                     snippetHighlights = snippet.highlights,
                     isOcr = false,
-                    folderName = treeUriToFolderName(row.treeUri),
+                    folderName = treeUriToFolderName(row.treeUri, row.docUri),
                     isNoteMatch = true,
                 )
             })
@@ -264,7 +262,7 @@ class SearchRepository @Inject constructor(
                     lineNumber = 0,
                     snippet = "", // filled from original text below, displayed rows only
                     isOcr = page.isOcr,
-                    folderName = treeUriToFolderName(document.treeUri),
+                    folderName = treeUriToFolderName(document.treeUri, document.uri),
                     isFilenameMatch = false,
                     // The viewer computes exact rects itself and starts at the first
                     // occurrence — a per-line rank could never index token rects
@@ -337,13 +335,12 @@ class SearchRepository @Inject constructor(
         else NormalizedMatcher.containsAdjacent(target, phrase)
 
     /** The document-name match targets of SEARCH-QRY-004: the extension-stripped
-     *  normalized basename, plus the normalized custom title when one exists,
-     *  folded as the index folds text.
+     *  normalized basename, plus the normalized custom title when one exists.
      *  Derived titles are not matched — they come from indexed page text. */
     // @spec SEARCH-QRY-014
     private fun nameMatchTargets(row: SearchDocumentRow): List<String> =
         listOfNotNull(row.filename.substringBeforeLast('.'), row.customTitle)
-            .map { NormalizedMatcher.indexFold(TextNormalizer.normalize(it)) }
+            .map(TextNormalizer::normalize)
             .filter { it.isNotEmpty() }
 
     /** The name-boost targets: those, and the same names with the punctuation that
@@ -351,7 +348,7 @@ class SearchRepository @Inject constructor(
     // @spec SEARCH-RANK-006
     private fun nameBoostTargets(row: SearchDocumentRow): List<String> =
         nameMatchTargets(row) + listOfNotNull(row.filename.substringBeforeLast('.'), row.customTitle).map { name ->
-            NormalizedMatcher.indexFold(
+            TextNormalizer.normalize(
                 name.map { if (TextNormalizer.isDeleted(it)) ' ' else it }.joinToString("")
             )
         }
@@ -377,8 +374,10 @@ class SearchRepository @Inject constructor(
         const val NOTE_KEY_OFFSET = 1_000_000_000L
     }
 
-    private fun treeUriToFolderName(treeUri: String): String {
-        if (treeUri.isBlank()) return ""
+    // @spec SEARCH-UI-007
+    private fun treeUriToFolderName(treeUri: String, uri: String): String {
+        // An old library row can lack its folder; its own address still names one.
+        if (treeUri.isBlank()) return if ("/tree/" in uri) "" else "From another app"
         return try {
             val parsed = Uri.parse(treeUri)
             val docId = runCatching { DocumentsContract.getTreeDocumentId(parsed) }.getOrNull()

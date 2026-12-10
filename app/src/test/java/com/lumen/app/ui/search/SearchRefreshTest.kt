@@ -14,7 +14,10 @@ import com.lumen.app.data.db.entity.PageEntity
 import com.lumen.app.data.db.entity.PageTextEntity
 import com.lumen.app.data.fs.SafRepository
 import com.lumen.app.data.repository.SearchRepository
+import com.lumen.app.data.repository.LibraryRepository
+import com.lumen.app.domain.usecase.ExternalDocuments
 import com.lumen.app.domain.usecase.IndexExternalDocumentUseCase
+import com.lumen.app.domain.usecase.IndexLibraryUseCase
 import com.lumen.app.domain.usecase.KeepExternalAccessUseCase
 import com.lumen.app.domain.usecase.SearchUseCase
 import kotlinx.coroutines.CoroutineScope
@@ -70,6 +73,7 @@ class SearchRefreshTest {
                 File.createTempFile("search", ".preferences_pb").also { it.delete() }
             },
         )
+        val external = ExternalDocuments(app, db.documentDao(), db.externalOpenDao(), saf, work.workManager)
         val repository = SearchRepository(db.pageTextDao(), db.documentDao(), db.bookmarkDao(), Dispatchers.Default)
         viewModel = SearchViewModel(
             app,
@@ -80,9 +84,11 @@ class SearchRefreshTest {
             work.workManager,
             saf,
             KeepExternalAccessUseCase(
-                app, db, db.externalOpenDao(), db.documentDao(), db.documentTitleDao(), db.renameDao(), saf,
-                IndexExternalDocumentUseCase(work.workManager, db.documentDao()),
+                app, db, db.externalOpenDao(), db.documentDao(), saf,
+                IndexExternalDocumentUseCase(work.workManager, db.documentDao()), external,
+                IndexLibraryUseCase(LibraryRepository(saf, db.documentDao()), work.workManager),
             ),
+            external,
             appScope,
         )
     }

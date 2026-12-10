@@ -74,6 +74,16 @@ interface PageTextDao {
     @Query("SELECT COUNT(*) FROM page_text t JOIN pages p ON t.pageId = p.id WHERE p.docId = :docId")
     suspend fun countForDocument(docId: Long): Int
 
+    @Query("SELECT pageId FROM page_text WHERE pageId > :after ORDER BY pageId LIMIT :limit")
+    suspend fun pageIdsAfter(after: Long, limit: Int): List<Long>
+
+    // Bytes, because substr() of a text stops at a U+0000, which older versions could store.
+    @Query("SELECT substr(CAST(text AS BLOB), :from, :count) FROM page_text WHERE pageId = :pageId")
+    suspend fun textBytes(pageId: Long, from: Int, count: Int): ByteArray?
+
+    @Query("UPDATE page_text SET textNorm = :textNorm WHERE pageId = :pageId")
+    suspend fun setTextNorm(pageId: Long, textNorm: String)
+
     // Original text for the displayed rows only — snippets are built in Kotlin
     // from original text (the FTS column holds normalized text), and fetching
     // the whole candidate pool would move megabytes per keystroke.

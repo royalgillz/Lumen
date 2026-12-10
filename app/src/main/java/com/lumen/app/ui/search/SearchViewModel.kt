@@ -9,6 +9,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import com.lumen.app.data.db.FtsQuerySanitizer
 import com.lumen.app.data.db.dao.DocumentDao
 import com.lumen.app.data.db.dao.DocumentTitleDao
 import com.lumen.app.data.db.dao.ExternalOpenDao
@@ -25,6 +26,7 @@ import com.lumen.app.domain.model.SearchFilters
 import com.lumen.app.domain.model.SearchResult
 import com.lumen.app.domain.model.SortOrder
 import com.lumen.app.domain.model.mergeRecents
+import com.lumen.app.domain.usecase.ExternalDocuments
 import com.lumen.app.domain.usecase.KeepExternalAccessUseCase
 import com.lumen.app.domain.usecase.SearchUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -71,6 +73,7 @@ class SearchViewModel @Inject constructor(
     private val workManager: WorkManager,
     private val safRepository: SafRepository,
     private val keepExternalAccess: KeepExternalAccessUseCase,
+    private val externalDocuments: ExternalDocuments,
     // Keep-access and recents-removal write external_opens rows and grants —
     // they must run to completion even when the user leaves the screen
     // mid-round-trip (a cancelled keep-access would leak the taken grant).
@@ -116,20 +119,13 @@ class SearchViewModel @Inject constructor(
 
     // Recently OPENED documents, surfaced on the Search home screen — user
     // recency, not indexer recency; status-blind by design. Library opens and
-    // external VIEW-intent opens merge into one recency-ordered list of 8.
+    // PDFs from other apps with lasting access merge into one recency-ordered
+    // list of 8.
     // @spec SEARCH-UI-004
     val recentDocuments: StateFlow<List<RecentDocument>> = combine(
         documentDao.observeRecentlyOpened(8),
         externalOpenDao.observeRecent(8),
-    ) { library, external ->
-        // External rows ship with the offer surface (v1.2: hidden) — the rows
-        // keep recording underneath for a seamless v1.3 return.
-        // @spec LIB-EXT-021
-        val shownExternal =
-            if (com.lumen.app.domain.model.ExternalAccessFeature.SHOW_EXTERNAL_RECENTS) external
-            else emptyList()
-        mergeRecents(library, shownExternal)
-    }
+    ) { library, external -> mergeRecents(library, external) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     /**
@@ -154,8 +150,6 @@ class SearchViewModel @Inject constructor(
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
     private suspend fun keepFilePickAppliesFor(docUri: String): Boolean = runCatching {
-        // v1.2 ships the keep-access surface off: expired rows keep their
-        // honest caption and removal affordance, but never open a picker.
         // @spec LIB-EXT-021
         if (!com.lumen.app.domain.model.ExternalAccessFeature.OFFERS_ENABLED) return@runCatching false
         val offer = ExternalAccessOffers.decide(
@@ -236,6 +230,7 @@ class SearchViewModel @Inject constructor(
                 is KeepExternalAccessUseCase.Result.Kept -> emitKeepAccessOpen(result.uri)
                 is KeepExternalAccessUseCase.Result.Rekeyed -> emitKeepAccessOpen(result.newUri)
                 is KeepExternalAccessUseCase.Result.DifferentDocument -> emitKeepAccessOpen(result.newUri)
+                is KeepExternalAccessUseCase.Result.AlreadySearchable -> emitKeepAccessOpen(result.uri)
                 is KeepExternalAccessUseCase.Result.Failed ->
                     _keepAccessOutcomes.emit(KeepAccessOutcome.Failed(result.message))
             }
@@ -243,33 +238,16 @@ class SearchViewModel @Inject constructor(
     }
 
     private suspend fun emitKeepAccessOpen(uri: String) {
-        val name = runCatching { externalOpenDao.getByUri(uri)?.displayName }.getOrNull() ?: "PDF"
+        val name = runCatching {
+            externalOpenDao.getByUri(uri)?.displayName ?: documentDao.getByUri(uri)?.filename
+        }.getOrNull() ?: "PDF"
         _keepAccessOutcomes.emit(KeepAccessOutcome.Open(uri, name))
     }
 
-    /**
-     * Long-press removal of an expired external recents row: the row goes,
-     * any ephemeral index rows go with it (removal means "forget this
-     * document" — its extracted text must not stay searchable for days), and
-     * any persisted read grant still held for its URI is released — a deleted
-     * row must never leave a grant undiscoverable (LIB-REC-007 discipline;
-     * release is a no-op for the dead grants expired rows typically carry).
-     * Gated: these are external_opens + grant writes, and must not interleave
-     * with a viewer session's record/release for the same document.
-     */
-    // @spec SEARCH-UI-013
+    /** Long-press removal of an external recents row, and of its searchable text. */
+    // @spec SEARCH-UI-013, LIB-EXT-023
     fun removeExternalRecent(docUri: String) {
-        appScope.launch(Dispatchers.IO) {
-            runCatching {
-                ExternalOpensGate.mutex.withLock {
-                    externalOpenDao.delete(docUri)
-                    documentDao.getByUri(docUri)?.let { doc ->
-                        if (doc.ephemeralExpiresAt != null) documentDao.delete(doc.id)
-                    }
-                    safRepository.releasePersistedRead(docUri)
-                }
-            }
-        }
+        appScope.launch(Dispatchers.IO) { runCatching { externalDocuments.remove(docUri) } }
     }
 
     /** docUri → user rename, for display titles on the recently-opened rows. */
@@ -334,7 +312,7 @@ class SearchViewModel @Inject constructor(
         @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
         combine(query, filters, scorerVariant) { q, f, v -> Triple(q.trim(), f, v) }
             .onEach { (q, _, _) ->
-                _isSearching.value = q.length >= 2
+                _isSearching.value = FtsQuerySanitizer.canSearch(q)
                 // Editing the query dismisses a previous failure immediately —
                 // showing "Search failed" over a query being corrected is noise.
                 _searchFailed.value = false
@@ -380,7 +358,7 @@ class SearchViewModel @Inject constructor(
 
     private suspend fun runSearch(search: Triple<String, SearchFilters, ScorerVariant>): SearchOutcome {
         val (q, f, v) = search
-        if (q.length < 2) return SearchOutcome.Idle
+        if (!FtsQuerySanitizer.canSearch(q)) return SearchOutcome.Idle
         return try {
             SearchOutcome.Success(searchUseCase(q, f, v))
         } catch (e: Exception) {

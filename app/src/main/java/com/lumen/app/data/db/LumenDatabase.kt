@@ -18,7 +18,6 @@ import com.lumen.app.data.db.entity.ExternalOpenEntity
 import com.lumen.app.data.db.entity.PageEntity
 import com.lumen.app.data.db.entity.PageTextEntity
 import com.lumen.app.data.db.entity.PageTextFtsEntity
-import com.lumen.app.data.text.TextNormalizer
 
 @Database(
     entities = [
@@ -97,11 +96,11 @@ abstract class LumenDatabase : RoomDatabase() {
             }
         }
 
-        // Normalized search text: adds page_text.textNorm (backfilled in SQL from
-        // TextNormalizer's replace chain) and points the FTS index at it, so
-        // punctuated identifiers (F-1, 802.11) match their compact forms. Pure
-        // SQL inside the migration transaction: no window where search runs
-        // against an unbuilt index, and interruption rolls back cleanly.
+        // Normalized search text: adds page_text.textNorm (backfilled in SQL)
+        // and points the FTS index at it, so punctuated identifiers (F-1, 802.11)
+        // match their compact forms. Pure SQL inside the migration transaction: no
+        // window where search runs against an unbuilt index, and interruption rolls
+        // back cleanly.
         // @spec SEARCH-IDX-001, SEARCH-IDX-002
         val MIGRATION_8_9 = object : Migration(8, 9) {
             override fun migrate(database: SupportSQLiteDatabase) {
@@ -109,7 +108,7 @@ abstract class LumenDatabase : RoomDatabase() {
                     "ALTER TABLE page_text ADD COLUMN textNorm TEXT NOT NULL DEFAULT ''"
                 )
                 database.execSQL(
-                    "UPDATE page_text SET textNorm = ${TextNormalizer.sqlNormExpr("text")}"
+                    "UPDATE page_text SET textNorm = ${oldNormExpr()}"
                 )
                 database.execSQL("DROP TABLE IF EXISTS `page_text_fts`")
                 database.execSQL(
@@ -118,6 +117,18 @@ abstract class LumenDatabase : RoomDatabase() {
                 )
                 database.execSQL("INSERT INTO page_text_fts(page_text_fts) VALUES('rebuild')")
             }
+        }
+
+        // Frozen: the form of 2026-07. SearchTextUpgrade brings these rows to the current form.
+        // @spec SEARCH-NORM-002
+        private fun oldNormExpr(): String {
+            var expr = "replace(text, '-' || char(13) || char(10), '')"
+            expr = "replace($expr, '-' || char(10), '')"
+            for (c in "-‐–—.'’,:") {
+                val literal = if (c == '\'') "''" else c.toString()
+                expr = "replace($expr, '$literal', '')"
+            }
+            return expr
         }
 
         // Display titles: URI-keyed rename store (survives row deletion, like

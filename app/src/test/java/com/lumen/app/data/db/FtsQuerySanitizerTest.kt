@@ -18,15 +18,15 @@ class FtsQuerySanitizerTest {
     @Test
     fun punctuatedIdentifier_normalizedToSingleToken() {
         assertEquals("f1*", FtsQuerySanitizer.sanitize("f-1"))
-        assertEquals("F1*", FtsQuerySanitizer.sanitize("F.1"))
-        assertEquals("I20*", FtsQuerySanitizer.sanitize("I-20"))
+        assertEquals("f1*", FtsQuerySanitizer.sanitize("F.1"))
+        assertEquals("i20*", FtsQuerySanitizer.sanitize("I-20"))
         assertEquals("80211*", FtsQuerySanitizer.sanitize("802.11"))
     }
 
     // @spec SEARCH-QRY-001
     @Test
     fun compactForm_unchangedByNormalization() {
-        assertEquals("F1*", FtsQuerySanitizer.sanitize("F1"))
+        assertEquals("f1*", FtsQuerySanitizer.sanitize("F1"))
     }
 
     // @spec SEARCH-QRY-001
@@ -47,9 +47,9 @@ class FtsQuerySanitizerTest {
     // @spec SEARCH-QRY-002
     @Test
     fun textualOperators_neverEmittedBare() {
-        // "AND" typed by the user becomes the prefix term "AND*", never a bare operator.
+        // "AND" typed by the user becomes the prefix term "and*", never a bare operator.
         val out = FtsQuerySanitizer.sanitize("cats AND dogs")
-        assertEquals("cats* AND* dogs*", out)
+        assertEquals("cats* and* dogs*", out)
     }
 
     // @spec SEARCH-QRY-003
@@ -83,14 +83,14 @@ class FtsQuerySanitizerTest {
         // Duplicate phrases double matchinfo hit totals; order of first
         // appearance is preserved.
         assertEquals("visa* form*", FtsQuerySanitizer.sanitize("visa form visa"))
-        // unicode61 case-folds, so a case-variant repeat is the same phrase.
-        assertEquals("Visa*", FtsQuerySanitizer.sanitize("Visa visa"))
+        // Normalization folds case, so a case-variant repeat is the same phrase.
+        assertEquals("visa*", FtsQuerySanitizer.sanitize("Visa visa"))
         // Normalization collapses punctuation variants onto one token too.
         assertEquals("f1*", FtsQuerySanitizer.sanitize("f-1 f1"))
-        // unicode61 also strips diacritics: "café" and "cafe" are ONE index
-        // term — emitting both would double its matchinfo counts.
-        assertEquals("café*", FtsQuerySanitizer.sanitize("café cafe"))
-        assertEquals("Ré*", FtsQuerySanitizer.sanitize("Ré re"))
+        // And diacritics: "café" and "cafe" are ONE index term — emitting both
+        // would double its matchinfo counts.
+        assertEquals("cafe*", FtsQuerySanitizer.sanitize("café cafe"))
+        assertEquals("re*", FtsQuerySanitizer.sanitize("Ré re"))
     }
 
     // @spec SEARCH-QRY-008
@@ -119,8 +119,7 @@ class FtsQuerySanitizerTest {
         // residual FTS metacharacters are stripped, not emitted.
         assertEquals("\"invoice* 4471*\"", FtsQuerySanitizer.sanitize("\"in-voice 4,471\""))
         assertEquals("\"80211* ok*\"", FtsQuerySanitizer.sanitize("\"802.11 (ok)\""))
-        // Diacritics pass through untouched — unicode61 folds them at match time.
-        assertEquals("\"café* noir*\"", FtsQuerySanitizer.sanitize("\"café noir\""))
+        assertEquals("\"cafe* noir*\"", FtsQuerySanitizer.sanitize("\"café noir\""))
     }
 
     // @spec SEARCH-QRY-009
@@ -192,8 +191,36 @@ class FtsQuerySanitizerTest {
     // @spec SEARCH-QRY-012
     @Test
     fun wordWithSymbol_onlyItsOpenEndIsAPrefix() {
-        assertEquals("R&D", FtsQuerySanitizer.sanitize("R&D"))
-        assertEquals("C++ guide*", FtsQuerySanitizer.sanitize("C++ guide"))
+        assertEquals("r&d", FtsQuerySanitizer.sanitize("R&D"))
+        assertEquals("c++ guide*", FtsQuerySanitizer.sanitize("C++ guide"))
+        assertEquals("\"c++ guide*\"", FtsQuerySanitizer.sanitize("\"C++ guide\""))
         assertEquals("foo&bar*", FtsQuerySanitizer.sanitize("foo&bar"))
+    }
+
+    // @spec SEARCH-QRY-016
+    @Test
+    fun runTypedWithoutASpace_isOnePhrase() {
+        assertEquals("\"合* 同*\"", FtsQuerySanitizer.sanitize("合同"))
+        assertEquals("\"合* 同*\" \"编* 号*\"", FtsQuerySanitizer.sanitize("合同 编号"))
+        assertEquals("\"smith* john*\"", FtsQuerySanitizer.sanitize("Smith,John"))
+    }
+
+    // @spec SEARCH-QRY-016
+    @Test
+    fun phraseOfSymbolsOnly_isLeftOut() {
+        assertEquals("report*", FtsQuerySanitizer.sanitize("report •&•&"))
+        assertEquals("report*", FtsQuerySanitizer.sanitize("report \"& &\""))
+        // Kept beside a word: a file name is compared with the symbol in it.
+        assertEquals("\"smith* &* sons*\"", FtsQuerySanitizer.sanitize("\"Smith & Sons\""))
+    }
+
+    // @spec SEARCH-QRY-005
+    @Test
+    fun oneCharacter_isEnoughOnlyInAScriptWithoutSpaces() {
+        assertEquals("法*", FtsQuerySanitizer.sanitize("法"))
+        assertNull(FtsQuerySanitizer.sanitize("a"))
+        for (query in listOf("法", "a", "a b", "ab", "C++", "", "-.-", "\"\"", "합")) {
+            assertEquals(query, FtsQuerySanitizer.sanitize(query) != null, FtsQuerySanitizer.canSearch(query))
+        }
     }
 }

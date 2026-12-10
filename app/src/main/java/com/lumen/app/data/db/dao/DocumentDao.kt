@@ -41,6 +41,9 @@ interface DocumentDao {
     @Query("SELECT * FROM documents WHERE uri = :uri LIMIT 1")
     suspend fun getByUri(uri: String): DocumentEntity?
 
+    @Query("SELECT * FROM documents WHERE uri = :uri LIMIT 1")
+    fun observeByUri(uri: String): Flow<DocumentEntity?>
+
     @Query("UPDATE documents SET status = :status WHERE id = :id")
     suspend fun updateStatus(id: Long, status: String)
 
@@ -291,13 +294,33 @@ interface DocumentDao {
     )
     suspend fun setEphemeralExpiry(uri: String, expiresAt: Long): Int
 
-    // TTL purge: deletes only expired ephemeral rows; pages and FTS rows
-    // cascade with them. Bookmarks (URI-keyed, no FK) and DataStore reading
-    // positions are exempt by construction — that exemption is a core promise.
-    // Returns the number of documents purged.
+    /** PDFs from other apps that have not been opened for 7 days. The second half finds
+     *  lasting access without an index row: password-protected or failed documents. */
     // @spec LIB-EXT-004
-    @Query("DELETE FROM documents WHERE ephemeralExpiresAt IS NOT NULL AND ephemeralExpiresAt < :now")
-    suspend fun purgeExpiredEphemeral(now: Long): Int
+    @Query("""
+        SELECT uri FROM documents WHERE ephemeralExpiresAt IS NOT NULL AND ephemeralExpiresAt < :now
+        UNION
+        SELECT docUri FROM external_opens WHERE persisted = 1 AND lastOpenedAt < :openedBefore
+          AND docUri NOT IN (SELECT uri FROM documents WHERE ephemeralExpiresAt IS NOT NULL)
+    """)
+    suspend fun expiredExternalUris(now: Long, openedBefore: Long): List<String>
+
+    // Pages and their text go with the row; bookmarks and reading positions have no
+    // foreign key and stay.
+    // @spec LIB-EXT-004
+    @Query("DELETE FROM documents WHERE uri = :uri AND ephemeralExpiresAt IS NOT NULL")
+    suspend fun deleteEphemeral(uri: String)
+
+    // @spec LIB-EXT-022
+    @Query("SELECT * FROM documents WHERE ephemeralExpiresAt IS NOT NULL")
+    suspend fun ephemeralDocuments(): List<DocumentEntity>
+
+    // @spec VIEW-EXT-011
+    @Query(
+        "SELECT uri FROM documents WHERE sizeBytes = :size AND uri != :exceptUri " +
+            "AND (status = 'indexed' OR ephemeralExpiresAt IS NOT NULL)"
+    )
+    suspend fun searchableUrisOfSize(size: Long, exceptUri: String): List<String>
 }
 
 data class FilenameSearchRow(

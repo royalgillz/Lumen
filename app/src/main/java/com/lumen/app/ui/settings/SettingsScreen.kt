@@ -174,7 +174,8 @@ fun SettingsScreen(
                         "documents, reading positions and recent searches.\n\n" +
                         "Lumen builds the index again by itself while your folders stay connected. It " +
                         "starts when you open the app, about 6 hours after its last check. To start " +
-                        "sooner, tap Index now in your library.",
+                        "sooner, tap Index now in your library. PDFs you opened from other apps " +
+                        "won't come back by themselves.",
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                 )
             },
@@ -479,7 +480,9 @@ private fun DataCard(onDeleteIndex: () -> Unit) {
             Text(
                 "Deletes the searchable text of your PDFs and your recently opened list. " +
                     "Your PDF files, bookmarks and notes stay. " +
-                    "Lumen builds the index again by itself.",
+                    "Lumen builds the index again by itself.\n\n" +
+                    "PDFs from other apps that you keep searchable stay for 7 days after you last open them. " +
+                    "Deleting the index removes those too.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

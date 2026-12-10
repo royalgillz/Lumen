@@ -8,10 +8,9 @@ import com.lumen.app.data.text.TextNormalizer
 object FtsQuerySanitizer {
     /**
      * Turns raw user input into a safe FTS4 MATCH expression against the
-     * normalized index column: FTS metacharacters and non-P separators become
-     * spaces, the remainder is TextNormalizer-normalized (so "f-1" → "f1"),
-     * and each distinct token (case-insensitively) becomes "token*" joined by
-     * a single space.
+     * normalized index column: FTS metacharacters and `/` become spaces, the
+     * remainder is TextNormalizer-normalized (so "F-1" → "f1"), and each
+     * distinct token becomes "token*" joined by a single space.
      *
      * A double-quoted segment with two or more tokens becomes an FTS4 phrase
      * of prefix terms ("invoice* 4471*") — adjacency, not implicit AND. Inner
@@ -26,25 +25,24 @@ object FtsQuerySanitizer {
      * syntax "AND" is a LITERAL search term — it would match (and highlight) the
      * word "and" in documents. A bare space means implicit AND under BOTH syntaxes.
      *
-     * Returns null when no search should run: no usable tokens, or no token with
-     * ≥ 2 normalized characters (a 1-char prefix term matches most of the index).
+     * Returns null when no search should run: no usable tokens, or only single
+     * characters of a script written with spaces.
      */
     fun sanitize(input: String): String? {
         val phrases = parsePhrases(input)
-        if (phrases.isEmpty()) return null
-        if (phrases.none { phrase -> phrase.any { it.length >= 2 } }) return null
-        // Index-identity dedupe per phrase: unicode61 folds case AND
-        // diacritics, so "Visa visa" and "café cafe" are each one term to FTS
-        // — emitting a term twice doubles every matchinfo hit total. The key
-        // must therefore fold exactly as the index does, not just lowercase.
-        // A quoted single token dedupes against the same unquoted token.
-        return phrases
-            .distinctBy { phrase -> phrase.joinToString(" ") { NormalizedMatcher.indexFold(it) } }
-            .joinToString(" ") { phrase ->
-                if (phrase.size == 1) prefixTerm(phrase[0])
-                else phrase.joinToString(" ", prefix = "\"", postfix = "\"") { prefixTerm(it) }
-            }
+        // One Chinese or Thai character is a word; one Latin letter starts most of the index.
+        if (phrases.none { phrase -> phrase.any { it.length >= 2 || TextNormalizer.isUnspaced(it.codePointAt(0)) } }) return null
+        // Emitting a term twice would double its matchinfo counts. Words are already
+        // folded, so equal terms are equal strings.
+        return phrases.distinct().joinToString(" ") { phrase ->
+            if (phrase.size == 1) prefixTerm(phrase[0])
+            else phrase.joinToString(" ", prefix = "\"", postfix = "\"") { prefixTerm(it) }
+        }
     }
+
+    /** Whether [input] is worth searching for; every screen asks here. */
+    // @spec SEARCH-QRY-005
+    fun canSearch(input: String): Boolean = sanitize(input) != null
 
     // A star after the last part of R&D or C++ would match every word starting with it.
     // @spec SEARCH-QRY-012
@@ -53,34 +51,34 @@ object FtsQuerySanitizer {
 
     /**
      * The query as a list of normalized phrases: each balanced double-quoted
-     * segment is one phrase (its tokens must be adjacent); each unquoted token
-     * is its own singleton phrase. Order of appearance preserved, no dedupe —
+     * segment is one phrase (its tokens must be adjacent), and so is each
+     * unquoted run typed without a space. Order of appearance preserved, no dedupe —
      * shared with the filename lane so both lanes group tokens identically.
      */
-    fun parsePhrases(input: String): List<List<String>> {
-        val phrases = mutableListOf<List<String>>()
-        for (segment in QueryQuotes.segments(input)) {
-            val tokens = tokenize(segment.text)
-            if (tokens.isEmpty()) continue
-            if (segment.quoted) phrases.add(tokens)
-            else tokens.forEach { phrases.add(listOf(it)) }
+    fun parsePhrases(input: String): List<List<String>> =
+        QueryQuotes.segments(input).flatMap { segment ->
+            val runs = runs(segment.text)
+            // An FTS4 phrase of symbols only matches no page.
+            (if (segment.quoted) listOf(runs.flatten()) else runs)
+                .filter { it.size == 1 || it.any { word -> word.any(TextNormalizer::isWordChar) } }
         }
-        return phrases
-    }
 
     /**
-     * The normalized query tokens [sanitize] builds its expression from —
-     * shared with callers that need the same gate or token list without the
-     * FTS syntax (e.g. the viewer's in-document search). Flat: quotes act as
-     * plain separators here.
+     * The normalized query tokens [sanitize] builds its expression from, without
+     * the FTS syntax. Flat: quotes act as plain separators here.
      */
-    fun tokenize(input: String): List<String> =
+    fun tokenize(input: String): List<String> = runs(input).flatten()
+
+    /** The words of [input], grouped by what was typed without a space: `合同` is two
+     *  words to the index but one phrase to the user. */
+    // @spec SEARCH-QRY-016
+    private fun runs(input: String): List<List<String>> =
         TextNormalizer.normalize(input.replace(SEPARATORS, " "))
-            .trim()
             .split(WHITESPACE)
+            .map { run -> run.split(TextNormalizer.GLUE).filter { it.isNotEmpty() } }
             .filter { it.isNotEmpty() }
 
-    /** FTS metacharacters plus separators outside set P. */
+    /** FTS metacharacters plus the separator `/`. */
     private val SEPARATORS = Regex("""["*()^/]""")
     private val WHITESPACE = Regex("\\s+")
 }

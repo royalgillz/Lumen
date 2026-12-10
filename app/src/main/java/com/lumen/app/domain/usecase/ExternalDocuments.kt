@@ -1,0 +1,167 @@
+package com.lumen.app.domain.usecase
+
+import android.content.Context
+import android.net.Uri
+import androidx.work.WorkManager
+import com.lumen.app.data.db.dao.DocumentDao
+import com.lumen.app.data.db.dao.ExternalOpenDao
+import com.lumen.app.data.db.entity.DocumentEntity
+import com.lumen.app.data.fs.SafRepository
+import com.lumen.app.domain.model.ExternalOpensGate
+import com.lumen.app.worker.IndexWorker
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * PDFs from other apps that Lumen keeps: a temporary `documents` row, an `external_opens`
+ * row and the permission to read that one file, which always leave together. The file, its
+ * bookmarks and its reading position are never deleted.
+ *
+ * [forget], [handOver], [moved] and [markOpened] need the caller to hold [ExternalOpensGate],
+ * which is not reentrant; the other functions take it themselves.
+ */
+@Singleton
+class ExternalDocuments @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val documentDao: DocumentDao,
+    private val externalOpenDao: ExternalOpenDao,
+    private val safRepository: SafRepository,
+    private val workManager: WorkManager,
+) {
+
+    /** Old to new address of the PDFs that moved since the app started. A viewer may still
+     *  show the old one; what the user does there belongs to the new one. */
+    // @spec LIB-EXT-025
+    private val _movedTo = MutableStateFlow<Map<String, String>>(emptyMap())
+    val movedTo: StateFlow<Map<String, String>> = _movedTo.asStateFlow()
+
+    fun moved(from: String, to: String) = _movedTo.update { it - to + (from to to) }
+
+    /** [uri] is being opened anew: it stands for itself again. */
+    fun forgetMove(uri: String) = _movedTo.update { it - uri }
+
+    /** Old and new address of each PDF a folder pass has handed over. */
+    // @spec VIEW-EXT-012
+    private val _handedOver = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 8)
+    val handedOver: SharedFlow<Pair<String, String>> = _handedOver.asSharedFlow()
+
+    // @spec LIB-REC-007, LIB-EXT-019
+    suspend fun forget(uri: String) {
+        workManager.cancelUniqueWork("index_external_$uri")
+        externalOpenDao.delete(uri)
+        documentDao.deleteEphemeral(uri)
+        safRepository.releasePersistedRead(uri)
+    }
+
+    /** "Remove from Lumen". */
+    // @spec LIB-EXT-023
+    suspend fun remove(uri: String) = ExternalOpensGate.mutex.withLock { forget(uri) }
+
+    /** Forgets what has not been opened for 7 days. A PDF another app handed over since
+     *  then is being opened right now, which starts its 7 days again. */
+    // @spec LIB-EXT-004, LIB-EXT-015
+    suspend fun forgetExpired(now: Long) {
+        val openedBefore = now - IndexWorker.EPHEMERAL_TTL_MS
+        ExternalOpensGate.mutex.withLock {
+            documentDao.expiredExternalUris(now, openedBefore)
+                .filterNot { safRepository.receivedSince(it, openedBefore) }
+                .forEach { forget(it) }
+        }
+    }
+
+    /** [to] is the same PDF and stays: it gets what the user attached to [from], which goes. */
+    // @spec LIB-EXT-003, LIB-EXT-022
+    suspend fun handOver(from: String, to: String) {
+        if (from == to) return
+        val opened = lastOpened(from)
+        val newer = opened > lastOpened(to)
+        // No folder: only a library row can move to one.
+        documentDao.moveUserData(from, to, newTree = "")
+        moved(from, to)
+        if (newer) documentDao.markOpened(to, opened)
+        try {
+            if (newer || safRepository.getLastPage(to) == null) safRepository.mergeLastPage(from, to)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Losing the page is better than keeping the PDF twice.
+        }
+        forget(from)
+    }
+
+    /** The user opened [uri], a library file or a kept PDF, perhaps under another address. */
+    // @spec LIB-EXT-004, VIEW-EXT-011
+    suspend fun markOpened(uri: String, now: Long) {
+        if (documentDao.markOpened(uri, now) > 0) return
+        documentDao.setEphemeralExpiry(uri, now + IndexWorker.EPHEMERAL_TTL_MS)
+        externalOpenDao.getByUri(uri)?.let { open ->
+            externalOpenDao.recordOpen(open.copy(lastOpenedAt = now)).forEach { forget(it) }
+        }
+    }
+
+    private suspend fun lastOpened(uri: String): Long = maxOf(
+        documentDao.getByUri(uri)?.lastOpenedAt ?: 0L,
+        externalOpenDao.getByUri(uri)?.lastOpenedAt ?: 0L,
+    )
+
+    /** Hands every kept PDF that the library folder [treeUri] has indexed too over to that folder. */
+    // @spec LIB-EXT-022
+    suspend fun handOverTo(treeUri: String) {
+        val kept = documentDao.ephemeralDocuments()
+        if (kept.isEmpty()) return
+        val rows = documentDao.getByTreeUri(treeUri).filter { it.status == DocumentEntity.STATUS_INDEXED }
+        for (doc in kept) {
+            val same = rows.firstOrNull {
+                classifyKeepAccessPick(doc.uri, it.uri) != KeepAccessPick.DIFFERENT_DOCUMENT
+            } ?: rows.firstOrNull {
+                doc.sizeBytes > 0 && it.sizeBytes == doc.sizeBytes &&
+                    sameContents(Uri.parse(doc.uri), Uri.parse(it.uri)) == true
+            } ?: continue
+            ExternalOpensGate.mutex.withLock { handOver(doc.uri, same.uri) }
+            _handedOver.emit(doc.uri to same.uri)
+        }
+    }
+
+    /** A searchable document with exactly the contents of [uri]. Reads whole files, so
+     *  never call it while holding the gate. */
+    // @spec VIEW-EXT-011
+    suspend fun searchableCopyOf(uri: Uri): String? = withContext(Dispatchers.IO) {
+        val size = runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize }
+        }.getOrNull() ?: 0L
+        if (size <= 0) return@withContext null
+        documentDao.searchableUrisOfSize(size, uri.toString())
+            .firstOrNull { sameContents(uri, Uri.parse(it)) == true }
+    }
+
+    /** Whether both files hold the same bytes; null when one of them cannot be read. */
+    // @spec LIB-EXT-017
+    fun sameContents(a: Uri, b: Uri): Boolean? = try {
+        open(a)?.use { left ->
+            open(b)?.use { right ->
+                // Byte by byte: how much one read returns differs between providers.
+                var byte = left.read()
+                while (byte >= 0 && byte == right.read()) byte = left.read()
+                byte < 0 && right.read() < 0
+            }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun open(uri: Uri): BufferedInputStream? =
+        context.contentResolver.openInputStream(uri)?.let { BufferedInputStream(it, 65_536) }
+}

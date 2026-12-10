@@ -28,7 +28,7 @@ data class PageTextEntity(
     @PrimaryKey val pageId: Long,
     /** Original extractor/OCR text — what snippets and the viewer display. */
     val text: String,
-    /** TextNormalizer output of [text] — what the FTS index matches against,
+    /** TextNormalizer.indexText of [text] — what the FTS index matches against,
      *  so punctuated identifiers (F-1) match their compact forms (F1). */
     @ColumnInfo(defaultValue = "") val textNorm: String,
 )

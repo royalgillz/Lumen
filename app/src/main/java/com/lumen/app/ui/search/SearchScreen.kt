@@ -217,8 +217,8 @@ fun SearchScreen(
                 is SearchViewModel.ExternalTap.Open ->
                     onResultClick(tap.uri, 0, tap.displayName, "", 0)
                 is SearchViewModel.ExternalTap.NeedsKeepAccess -> {
-                    // With the keep-access surface shipped off (v1.2), the
-                    // probe still saves the doomed open — the explanation is
+                    // With the keep-access surface switched off, the probe
+                    // still saves the doomed open — the explanation is
                     // the whole outcome.
                     // @spec LIB-EXT-021
                     if (com.lumen.app.domain.model.ExternalAccessFeature.OFFERS_ENABLED) {
@@ -337,11 +337,11 @@ fun SearchScreen(
                     onRemove = { viewModel.removeHistoryItem(it) },
                     onClearAll = { viewModel.clearHistory() },
                 )
-                // A query that normalizes to nothing (pure punctuation) is an
+                // A query not worth searching (one letter, pure punctuation) is an
                 // empty query from the index's point of view — idle home, not
                 // stale results or a misleading "no results".
-                // @spec SEARCH-QRY-003
-                query.trim().length < 2 || FtsQuerySanitizer.tokenize(query).isEmpty() ->
+                // @spec SEARCH-QRY-003, SEARCH-QRY-005
+                !FtsQuerySanitizer.canSearch(query) ->
                     SearchEmptyState(
                     indexedCount = indexedCount,
                     recentSearches = searchHistory,
@@ -1447,7 +1447,8 @@ private fun SearchEmptyState(
         return
     }
     // Nothing indexed yet — keep the original onboarding-style prompt.
-    if (indexedCount == 0 && showNoIndexPrompt) {
+    // @spec SEARCH-UI-004
+    if (indexedCount == 0 && recentDocuments.isEmpty() && showNoIndexPrompt) {
         if (hasFolders) {
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                 NothingIndexedState(isIndexing = isIndexing, onIndexNow = onIndexNow)
@@ -1563,7 +1564,7 @@ private fun SearchEmptyState(
                     // @spec SEARCH-UI-007, SEARCH-UI-011
                     is RecentDocument.External -> ExternalRecentRow(
                         docUri = recent.docUri,
-                        displayName = recent.displayName,
+                        displayName = customTitles[recent.docUri] ?: recent.displayName,
                         expired = recent.accessLost,
                         keepFilePickApplies = expiredKeepFile[recent.docUri] == true,
                         // Live rows probe first (SEARCH-UI-014): a transient
@@ -1654,8 +1655,8 @@ private fun RecentDocumentRow(
  * with an honest caption instead of vanishing. When the keep-file re-pick
  * applies, tapping opens the keep-access picker instead of a doomed open
  * attempt; otherwise the tap stays a normal open (the viewer's access-loss
- * surface owns the folder-based escape hatches). Expired rows are removable
- * via long-press. Reading position is untouched by expiry — it survives for a
+ * surface owns the folder-based escape hatches). Every row is removable via
+ * long-press. Reading position is untouched by expiry — it survives for a
  * later successful reopen by design.
  */
 // @spec SEARCH-UI-007, SEARCH-UI-011, SEARCH-UI-012, SEARCH-UI-013
@@ -1685,12 +1686,11 @@ private fun ExternalRecentRow(
                             ExternalRecentTap.OPEN -> onClick()
                         }
                     },
-                    onLongClick = if (expired) {
-                        {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            showMenu = true
-                        }
-                    } else null,
+                    onLongClickLabel = "Remove from Lumen",
+                    onLongClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        showMenu = true
+                    },
                 )
                 .padding(horizontal = 16.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1737,7 +1737,7 @@ private fun ExternalRecentRow(
             onDismissRequest = { showMenu = false },
         ) {
             DropdownMenuItem(
-                text = { Text("Remove from recents") },
+                text = { Text("Remove from Lumen") },
                 leadingIcon = { Icon(Icons.Default.Clear, null, modifier = Modifier.size(18.dp)) },
                 onClick = {
                     showMenu = false

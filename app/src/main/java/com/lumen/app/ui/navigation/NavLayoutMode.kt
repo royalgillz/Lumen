@@ -1,5 +1,6 @@
 package com.lumen.app.ui.navigation
 
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavController
 import androidx.navigation.NavOptionsBuilder
 
@@ -65,6 +66,17 @@ fun searchDeliveryTarget(currentRoute: String?, layout: NavLayoutMode, stackRoot
 // @spec NAV-017
 fun NavController.closeScreen(route: String) {
     popBackStack(route, inclusive = true)
+}
+
+/** Puts [route] in the place of the screen at [entry]. Does nothing when that one is
+ *  already left or replaced, which a late or repeated request can find. */
+// @spec LIB-REN-008, VIEW-EXT-012
+fun NavController.replaceScreen(entry: NavBackStackEntry, route: String) {
+    if (currentBackStackEntry?.id != entry.id) return
+    navigate(route) {
+        popUpTo(entry.destination.id) { inclusive = true }
+        launchSingleTop = true
+    }
 }
 
 /** Shows [home] for a launcher search. An open viewer closes first: [barNavOptions]

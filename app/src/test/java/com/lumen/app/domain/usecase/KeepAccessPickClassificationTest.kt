@@ -114,4 +114,28 @@ class KeepAccessPickClassificationTest {
             classifyKeepAccessPick("file:///sdcard/a.pdf", "file:///sdcard/a.pdf"),
         )
     }
+
+    // @spec LIB-EXT-017
+    @Test
+    fun differentId_isDecidedByTheContents() {
+        val different = KeepAccessPick.DIFFERENT_DOCUMENT
+        assertEquals(KeepAccessPick.SAME_DOCUMENT, resolvePick(different, true, "a.pdf", "a (1).pdf"))
+        assertEquals(different, resolvePick(different, false, "a.pdf", "a.pdf"))
+    }
+
+    // @spec LIB-EXT-017
+    @Test
+    fun differentId_isDecidedByTheName_onlyWhenTheOriginalIsUnreadable() {
+        val different = KeepAccessPick.DIFFERENT_DOCUMENT
+        assertEquals(KeepAccessPick.SAME_DOCUMENT, resolvePick(different, null, "a.pdf", "A.PDF"))
+        assertEquals(different, resolvePick(different, null, "a.pdf", "b.pdf"))
+        assertEquals(different, resolvePick(different, null, null, null))
+    }
+
+    // @spec LIB-EXT-017
+    @Test
+    fun sameId_isNeverOverridden() {
+        assertEquals(KeepAccessPick.SAME_URI, resolvePick(KeepAccessPick.SAME_URI, false, "a.pdf", "b.pdf"))
+        assertEquals(KeepAccessPick.SAME_DOCUMENT, resolvePick(KeepAccessPick.SAME_DOCUMENT, false, null, null))
+    }
 }

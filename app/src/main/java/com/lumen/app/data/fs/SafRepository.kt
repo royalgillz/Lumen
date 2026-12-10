@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
+import com.lumen.app.data.db.FtsQuerySanitizer
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -37,6 +38,8 @@ class SafRepository @Inject constructor(
         private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         private val KEY_NAV_LAYOUT = stringPreferencesKey("nav_layout")
         private val KEY_LAST_AUTO_RESCAN_AT = longPreferencesKey("last_auto_rescan_at")
+        // A later change of the stored search text needs a new key, which starts the pass again.
+        private val KEY_SEARCH_TEXT_V2 = longPreferencesKey("search_text_v2_upgraded_to")
     }
 
     val hasCompletedOnboarding: Flow<Boolean> = dataStore.data.map { prefs ->
@@ -122,15 +125,31 @@ class SafRepository @Inject constructor(
     /** Takes a persistable read grant for an externally opened document when the
      *  sender offered one; most mailers don't — failure is fine, the grant stays
      *  transient and the recents entry self-heals when it dies. */
-    // @spec LIB-REC-004
+    // @spec LIB-REC-004, LIB-EXT-020
     fun takePersistableReadIfOffered(uri: Uri, intentFlags: Int) {
-        if (intentFlags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION == 0) return
-        try {
-            context.contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
-        } catch (_: SecurityException) {}
+        synchronized(receivedThisRun) {
+            receivedThisRun[uri.toString()] = System.currentTimeMillis()
+            if (intentFlags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION == 0) return
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: SecurityException) {}
+        }
+    }
+
+    // When other apps handed over a PDF since the app started: until the viewer has
+    // opened it, no row says so.
+    private val receivedThisRun = HashMap<String, Long>()
+
+    fun receivedSince(uriString: String, time: Long): Boolean =
+        synchronized(receivedThisRun) { (receivedThisRun[uriString] ?: 0L) >= time }
+
+    /** Releases a grant that no row refers to, unless its PDF is being opened right now. */
+    // @spec LIB-EXT-020
+    fun releaseOrphanedRead(uriString: String) = synchronized(receivedThisRun) {
+        if (uriString !in receivedThisRun) releasePersistedRead(uriString)
     }
 
     /** Releases any persisted read grant held for a deleted external-opens row —
@@ -167,13 +186,6 @@ class SafRepository @Inject constructor(
     suspend fun anyLibraryTreeCovers(docUri: String): Boolean =
         anyLibraryTreeCovers(dataStore.data.first()[KEY_FOLDER_URIS].orEmpty(), docUri)
 
-    /**
-     * Whether a library folder covers [docUri] AND that folder's tree grant is
-     * actually held right now. Coverage on paper is not access: library rows
-     * survive tree-grant loss (the lost-permission banner exists for exactly
-     * that), so releasing a doc-form grant — or skipping a keep-access record —
-     * on the strength of a dead tree destroys the one working access path.
-     */
     /** Every persisted non-tree (single-document) read grant currently held —
      *  the startup orphan sweep's input (LIB-EXT-020). */
     fun persistedDocGrantUris(): List<String> =
@@ -181,18 +193,21 @@ class SafRepository @Inject constructor(
             .filter { it.isReadPermission && it.uri.pathSegments.firstOrNull() != "tree" }
             .map { it.uri.toString() }
 
+    /**
+     * The library folder that holds [docUri] and whose tree grant is actually held right
+     * now; of overlapping folders the innermost, which lists the file (LIB-DUP-002).
+     * Coverage on paper is not access: library rows survive tree-grant loss (the
+     * lost-permission banner exists for exactly that), so releasing a doc-form grant — or
+     * skipping a keep-access record — on the strength of a dead tree destroys the one
+     * working access path.
+     */
     // @spec LIB-EXT-018
-    suspend fun anyLiveLibraryTreeCovers(docUri: String): Boolean {
-        val covering = dataStore.data.first()[KEY_FOLDER_URIS].orEmpty()
-            .filter { libraryTreeCoversDoc(it, docUri) }
-        if (covering.isEmpty()) return false
-        val held = context.contentResolver.persistedUriPermissions
-            .asSequence()
-            .filter { it.isReadPermission }
-            .map { it.uri.toString() }
-            .toSet()
-        return covering.any { it in held }
-    }
+    suspend fun liveLibraryTreeCovering(docUri: String): String? =
+        dataStore.data.first()[KEY_FOLDER_URIS].orEmpty()
+            .filter { libraryTreeCoversDoc(it, docUri) && hasPersistedPermission(Uri.parse(it)) }
+            .maxByOrNull { it.length }
+
+    suspend fun anyLiveLibraryTreeCovers(docUri: String): Boolean = liveLibraryTreeCovering(docUri) != null
 
     // ── Search history ────────────────────────────────────────────────────────
 
@@ -208,7 +223,7 @@ class SafRepository @Inject constructor(
     suspend fun addToSearchHistory(query: String) {
         // '|' is the storage delimiter; a query containing it would corrupt the list.
         val trimmed = query.trim().replace('|', ' ').trim()
-        if (trimmed.length < 2) return
+        if (!FtsQuerySanitizer.canSearch(trimmed)) return
         dataStore.edit { prefs ->
             val current = prefs[KEY_SEARCH_HISTORY].orEmpty()
                 .split("|")
@@ -317,6 +332,17 @@ class SafRepository @Inject constructor(
 
     suspend fun setLastAutoRescanAt(ts: Long) {
         dataStore.edit { it[KEY_LAST_AUTO_RESCAN_AT] = ts }
+    }
+
+    /** The last page whose stored search text is known to be in the current form;
+     *  `Long.MAX_VALUE` once all are. */
+    // @spec SEARCH-IDX-004
+    val searchTextUpgradedTo: Flow<Long> = dataStore.data.map { prefs ->
+        prefs[KEY_SEARCH_TEXT_V2] ?: 0L
+    }
+
+    suspend fun setSearchTextUpgradedTo(pageId: Long) {
+        dataStore.edit { it[KEY_SEARCH_TEXT_V2] = pageId }
     }
 
     // ── Reading progress ──────────────────────────────────────────────────────

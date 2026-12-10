@@ -266,7 +266,7 @@ class DocumentIndexerTest {
         assertEquals(listOf(0, 1, 2), hits("walrus"))
     }
 
-    // @spec LIB-IDX-008
+    // @spec LIB-IDX-008, SEARCH-IDX-007
     @Test
     fun ocrReplacesAShortOwnText_andLeavesNothingBehindInSearch() {
         text = listOf("stampmark", "stampmark")

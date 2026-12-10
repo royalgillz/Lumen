@@ -55,7 +55,7 @@ class PageTextDaoTest {
             PageTextEntity(
                 pageId = pageId,
                 text = text,
-                textNorm = com.lumen.app.data.text.TextNormalizer.normalize(text),
+                textNorm = com.lumen.app.data.text.TextNormalizer.indexText(text),
             )
         )
 

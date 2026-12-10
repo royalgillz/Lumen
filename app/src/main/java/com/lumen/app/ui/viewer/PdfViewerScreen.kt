@@ -11,6 +11,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -118,10 +119,14 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import com.lumen.app.data.db.FtsQuerySanitizer
 import com.lumen.app.data.db.entity.BookmarkEntity
 import com.lumen.app.data.fs.ExternalAccessOffer
 import com.lumen.app.data.fs.ExternalAccessPickerTargets
@@ -136,6 +141,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.FileOutputStream
 import kotlin.math.roundToInt
+
+// A PDF chosen again from the error screen may turn out to be password-protected.
+// @spec VIEW-EXT-006
+private const val MSG_KEPT = "This PDF stays searchable for 7 days unless it's password-protected. " +
+    "Opening it again restarts the 7 days."
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -238,7 +248,7 @@ fun PdfViewerScreen(
         (if (isViewerSearchActive) viewerSearchText else committedQuery).trim()
     }
     var suppressRestoredSearchJump by remember(uri) {
-        mutableStateOf(restoredAfterProcessDeath && restoredQuery.length >= 2)
+        mutableStateOf(restoredAfterProcessDeath && FtsQuerySanitizer.canSearch(restoredQuery))
     }
     // The view may pan to the active match only once a search action of this
     // composition asked for it: a restored or rotated viewer shows the same match
@@ -328,6 +338,9 @@ fun PdfViewerScreen(
 
     // "Make this PDF permanent" guided sheet (Downloads root, API 30+ only).
     var showLumenPdfsSheet by remember(uri) { mutableStateOf(false) }
+    // The reader tapped the page to hide the offer: a zoom brings back only the controls.
+    // @spec VIEW-EXT-003
+    var offerHidden by remember(uri) { mutableStateOf(false) }
     // null = creating, true = ready, false = failed.
     var lumenPdfsFolderReady by remember(uri) { mutableStateOf<Boolean?>(null) }
 
@@ -367,11 +380,11 @@ fun PdfViewerScreen(
         }
     }
 
-    // KEEP_FILE: single-file re-pick, pre-aimed at the containing folder when
-    // one is derivable. The contract is remembered per document URI, and the
+    // Single-file re-pick, pre-aimed at the containing folder when one is
+    // derivable. The contract is remembered per document URI, and the
     // banner's document URI is captured at LAUNCH time — a document swap while
     // the picker is up must not misclassify the pick against the new document.
-    // @spec VIEW-EXT-006
+    // @spec VIEW-EXT-004, VIEW-EXT-006
     var keepAccessOriginal by rememberSaveable(uri) { mutableStateOf<String?>(null) }
     val keepFileContract = remember(uri) {
         object : ActivityResultContracts.OpenDocument() {
@@ -387,30 +400,75 @@ fun PdfViewerScreen(
         val original = keepAccessOriginal
         keepAccessOriginal = null
         if (picked != null && original != null) {
-            viewModel.onKeepAccessPicked(original, picked)
+            viewModel.onKeepAccessPicked(original, picked, filename)
+        } else if (original != null) {
+            scope.launch {
+                snackbarHostState.showSnackbar(
+                    "Nothing was kept. If you couldn't find the file, save it from the other app first, then try again."
+                )
+            }
+        }
+    }
+    val chooseFile: () -> Unit = {
+        // One picker at a time: a double tap would open two, and only the first
+        // answer counts.
+        if (keepAccessOriginal == null) {
+            keepAccessOriginal = uri
+            runCatching { keepFileLauncher.launch(arrayOf("application/pdf")) }
+                .onSuccess {
+                    Toast.makeText(context, "Find “$filename” and tap it", Toast.LENGTH_LONG).show()
+                }
+                .onFailure {
+                    keepAccessOriginal = null
+                    scope.launch { snackbarHostState.showSnackbar("Couldn't open the file picker") }
+                }
         }
     }
 
-    // Keep-access outcomes: confirmation, distinct failure messages, and the
-    // nav-entry replacement when the pick landed on a different URI (the same
-    // replace pattern a file rename uses — the old URI's stores were re-keyed).
+    // Keep-access outcomes that leave the document where it is.
     // @spec VIEW-EXT-006
     LaunchedEffect(Unit) {
         viewModel.keepAccessEvents.collect { event ->
             when (val result = event.result) {
-                is KeepExternalAccessUseCase.Result.Kept ->
-                    snackbarHostState.showSnackbar("Lumen will keep access to this PDF")
-                is KeepExternalAccessUseCase.Result.Rekeyed ->
-                    onRenamed(
-                        result.newUri,
-                        event.newDisplayName ?: filename,
-                        viewModel.lastViewedPage.coerceAtLeast(0),
-                    )
-                is KeepExternalAccessUseCase.Result.DifferentDocument ->
-                    onRenamed(result.newUri, event.newDisplayName ?: "PDF", 0)
-                is KeepExternalAccessUseCase.Result.Failed ->
-                    snackbarHostState.showSnackbar(result.message)
+                is KeepExternalAccessUseCase.Result.Kept -> snackbarHostState.showSnackbar(MSG_KEPT)
+                is KeepExternalAccessUseCase.Result.Failed -> snackbarHostState.showSnackbar(result.message)
+                else -> Unit
             }
+        }
+    }
+
+    // The document is at a different URI now: the nav entry is replaced (the same
+    // replace pattern a file rename uses — the old URI's stores were re-keyed). Not
+    // while a bookmark note is being typed. Toasts, because the replacement would
+    // take a snackbar away with it.
+    // @spec VIEW-EXT-002, VIEW-EXT-006, VIEW-EXT-011, VIEW-EXT-012
+    val redirect by viewModel.redirect.collectAsState()
+    LaunchedEffect(uri, redirect, noteDialogBookmarkId) {
+        val event = redirect?.takeIf { it.docUri == uri && noteDialogBookmarkId == null } ?: return@LaunchedEffect
+        fun toast(text: String) = Toast.makeText(context, text, Toast.LENGTH_LONG).show()
+        when (val result = event.result) {
+            is KeepExternalAccessUseCase.Result.Rekeyed -> {
+                toast(MSG_KEPT)
+                onRenamed(result.newUri, event.newDisplayName ?: filename, displayPage.intValue)
+            }
+            is KeepExternalAccessUseCase.Result.DifferentDocument -> {
+                toast("That's a different PDF. It's searchable for 7 days unless it's password-protected.")
+                onRenamed(result.newUri, event.newDisplayName ?: "PDF", 0)
+            }
+            is KeepExternalAccessUseCase.Result.AlreadySearchable -> {
+                if (event.fromPick) {
+                    toast(
+                        if (result.sameDocument) "This PDF is in one of your Lumen folders."
+                        else "That's a different PDF. It's in one of your Lumen folders."
+                    )
+                }
+                onRenamed(
+                    result.uri,
+                    event.newDisplayName ?: if (result.sameDocument) filename else "PDF",
+                    if (result.sameDocument) displayPage.intValue else 0,
+                )
+            }
+            else -> Unit
         }
     }
 
@@ -522,13 +580,21 @@ fun PdfViewerScreen(
         }
     }
 
-    // Auto-hide controls after 4.2s — but never while an error or password
-    // prompt is shown (the toolbar is the only way out), and never under
+    // The keep offer shows with the other controls: a tap on the page hides both.
+    // @spec VIEW-EXT-003
+    val access = externalAccess?.takeIf { it.docUri == uri && isLoaded }
+    val offerVisible = access != null && access.offer != ExternalAccessOffer.NONE &&
+        showControls && !offerHidden && !isViewerSearchActive
+
+    // Auto-hide controls after 4.2s — but never while an error, password prompt
+    // or offer is shown (the toolbar is the only way out), and never under
     // touch exploration (hidden chrome is unreachable to a screen reader).
-    // @spec VIEW-PILL-001, VIEW-PILL-003
-    LaunchedEffect(showControls, controlsTouchTick, isFailed, isLocked, showOverflowMenu, touchExplorationEnabled) {
+    // @spec VIEW-PILL-001, VIEW-PILL-003, VIEW-EXT-003
+    LaunchedEffect(
+        showControls, controlsTouchTick, isFailed, isLocked, showOverflowMenu, touchExplorationEnabled, offerVisible,
+    ) {
         if (showControls && !isViewerSearchActive && !isFailed && !isLocked &&
-            !showOverflowMenu && !touchExplorationEnabled
+            !showOverflowMenu && !touchExplorationEnabled && !offerVisible
         ) {
             delay(4200)
             showControls = false
@@ -584,7 +650,7 @@ fun PdfViewerScreen(
         // never be swallowed, even if the restored search itself found nothing.
         // @spec VIEW-SESS-001
         if (effectiveQuery != restoredQuery) suppressRestoredSearchJump = false
-        if (effectiveQuery.length < 2) {
+        if (!FtsQuerySanitizer.canSearch(effectiveQuery)) {
             viewModel.clearSearch()
             return@LaunchedEffect
         }
@@ -878,31 +944,18 @@ fun PdfViewerScreen(
                     // An expired external doc gets its escape hatch right on the
                     // failure screen — the same keep-file picker the banner
                     // offers, not a dead-end message.
-                    // @spec VIEW-EXT-009
-                    // The recovery action ships with the offer surface (v1.2:
-                    // off) — the honest message stays either way.
-                    // @spec LIB-EXT-021
+                    // @spec VIEW-EXT-009, LIB-EXT-021
                     val accessExpired = state.message == MSG_EXTERNAL_ACCESS_EXPIRED &&
                         com.lumen.app.domain.model.ExternalAccessFeature.OFFERS_ENABLED
                     PdfErrorScreen(
                         message = state.message,
                         onBack = onBack,
                         onRetry = when {
-                            accessExpired -> {
-                                {
-                                    keepAccessOriginal = uri
-                                    runCatching { keepFileLauncher.launch(arrayOf("application/pdf")) }
-                                        .onFailure {
-                                            keepAccessOriginal = null
-                                            scope.launch { snackbarHostState.showSnackbar("Couldn't open the file picker") }
-                                        }
-                                    Unit
-                                }
-                            }
+                            accessExpired -> chooseFile
                             state.canRetry -> { { viewModel.retry() } }
                             else -> null
                         },
-                        retryLabel = if (accessExpired) "Keep access to this file" else "Try again",
+                        retryLabel = if (accessExpired) "Choose the file again" else "Try again",
                     )
                 } else if (isLocked) {
                     PdfErrorScreen(
@@ -930,6 +983,7 @@ fun PdfViewerScreen(
                                         }
                                         override fun onSingleTap() {
                                             showControls = !showControls
+                                            offerHidden = !showControls
                                             if (!showControls) {
                                                 showBrightnessSlider = false
                                                 // Hiding chrome keeps the current query's
@@ -1067,14 +1121,11 @@ fun PdfViewerScreen(
                     .padding(bottom = 90.dp),
             )
 
-            // Make-permanent offer: one quiet, dismissible line under the top
-            // chrome, only for the current external document while an offer
-            // applies. Dismissal persists — the offer never nags.
+            // Keep offer: one quiet, dismissible card under the top chrome, only
+            // for the current external document while an offer applies. Dismissal
+            // persists — the offer never nags.
             // @spec VIEW-EXT-003, VIEW-EXT-004
-            val access = externalAccess
-            if (access != null && access.docUri == uri &&
-                access.offer != ExternalAccessOffer.NONE && isLoaded
-            ) {
+            if (offerVisible) {
                 ExternalAccessBanner(
                     offer = access.offer,
                     onAddFolder = {
@@ -1087,14 +1138,7 @@ fun PdfViewerScreen(
                             scope.launch { snackbarHostState.showSnackbar("Couldn't open the folder picker") }
                         }
                     },
-                    onKeepFile = {
-                        keepAccessOriginal = access.docUri
-                        runCatching { keepFileLauncher.launch(arrayOf("application/pdf")) }
-                            .onFailure {
-                                keepAccessOriginal = null
-                                scope.launch { snackbarHostState.showSnackbar("Couldn't open the file picker") }
-                            }
-                    },
+                    onKeepFile = chooseFile,
                     onMakePermanent = { showLumenPdfsSheet = true },
                     onDismiss = { viewModel.dismissExternalOffer() },
                     modifier = Modifier.align(Alignment.TopCenter),
@@ -1235,10 +1279,26 @@ fun PdfViewerScreen(
                                             }
                                     },
                                 )
+                                // Stays after "Not now", and comes back after a removal.
+                                // @spec VIEW-EXT-004
+                                if (com.lumen.app.domain.model.ExternalAccessFeature.OFFERS_ENABLED &&
+                                    access != null && !access.coveredByLibrary &&
+                                    libraryDocument == null && activePdfPassword == null
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Keep this PDF searchable") },
+                                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            controlsTouchTick++
+                                            chooseFile()
+                                        },
+                                    )
+                                }
                                 if (libraryDocument != null) {
                                     // Opens the shared document detail sheet
-                                    // (rename lives there). External VIEW-intent
-                                    // opens have no library row and no Details.
+                                    // (rename lives there). External opens that
+                                    // were not kept have no row and no Details.
                                     // @spec LIB-REN-007
                                     DropdownMenuItem(
                                         text = { Text("Details") },
@@ -1368,7 +1428,7 @@ fun PdfViewerScreen(
                                         modifier = Modifier.size(20.dp),
                                     )
                                 }
-                            } else if (viewerSearchQuery.length in 1..1) {
+                            } else if (viewerSearchQuery.isNotEmpty() && !FtsQuerySanitizer.canSearch(viewerSearchQuery)) {
                                 Text(
                                     "Type at least 2 letters",
                                     style = MaterialTheme.typography.labelSmall,
@@ -1702,10 +1762,8 @@ private fun PdfErrorScreen(
 }
 
 /**
- * The make-permanent offer: one line of honesty about transient access plus
- * the escape hatch(es) the decision matrix picked, in the same floating-card
- * idiom as the zoom pill. LUMEN_PDFS_FLOW keeps the single-file re-pick
- * offered alongside as the lighter option.
+ * The keep offer, in the same floating-card idiom as the zoom pill. Only
+ * KEEP_FILE is presented (LIB-EXT-021).
  */
 // @spec VIEW-EXT-003, VIEW-EXT-007
 @Composable
@@ -1720,7 +1778,8 @@ private fun ExternalAccessBanner(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -1729,15 +1788,16 @@ private fun ExternalAccessBanner(
         Column(modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = "Lumen may lose access to this PDF after you close it",
+                    text = "Lumen can't search this PDF yet. Choose the file once to make it searchable " +
+                        "for 7 days after you last open it. Lumen doesn't copy the file.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
                 )
-                IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                IconButton(onClick = onDismiss) {
                     Icon(
                         Icons.Default.Close,
-                        contentDescription = "Dismiss this offer",
+                        contentDescription = "Not now",
                         modifier = Modifier.size(16.dp),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1752,7 +1812,7 @@ private fun ExternalAccessBanner(
                     ExternalAccessOffer.ADD_FOLDER ->
                         TextButton(onClick = onAddFolder) { Text("Add its folder to Lumen") }
                     ExternalAccessOffer.KEEP_FILE ->
-                        TextButton(onClick = onKeepFile) { Text("Keep access to this file") }
+                        TextButton(onClick = onKeepFile) { Text("Keep this PDF searchable") }
                     ExternalAccessOffer.LUMEN_PDFS_FLOW -> {
                         TextButton(onClick = onKeepFile) { Text("Keep access") }
                         TextButton(onClick = onMakePermanent) { Text("Make permanent") }

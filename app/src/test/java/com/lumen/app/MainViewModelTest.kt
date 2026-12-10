@@ -12,7 +12,9 @@ import com.lumen.app.data.db.LumenDatabase
 import com.lumen.app.data.db.dao.DocumentDao
 import com.lumen.app.data.fs.SafRepository
 import com.lumen.app.data.repository.LibraryRepository
+import com.lumen.app.data.repository.SearchTextUpgrade
 import com.lumen.app.domain.model.ExternalOpensGate
+import com.lumen.app.domain.usecase.ExternalDocuments
 import com.lumen.app.domain.usecase.IndexLibraryUseCase
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -58,6 +60,8 @@ class MainViewModelTest {
         documentDao,
         db.pageTextDao(),
         db.externalOpenDao(),
+        ExternalDocuments(context, documentDao, db.externalOpenDao(), saf, work.workManager),
+        SearchTextUpgrade(db, saf),
     )
 
     private suspend fun until(condition: suspend () -> Boolean) =

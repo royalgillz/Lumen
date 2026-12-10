@@ -1,6 +1,6 @@
 # Privacy Policy — Lumen
 
-**Applies to: Lumen v1.0 · Last updated: May 2026**
+**Applies to: Lumen v1.0 and later · Last updated: December 2026**
 
 Lumen collects no data. Here is exactly what happens on your device:
 
@@ -27,6 +27,7 @@ No other permissions are requested or used.
 
 - **Search index (SQLite):** stored in the app's private storage. Contains extracted text lines from your PDFs. Deleted automatically when you uninstall the app.
 - **Folder paths:** the SAF URIs of folders you add to Lumen, stored in app preferences.
+- **PDFs from other apps:** if the sending app gives lasting access, or you choose "Keep this PDF searchable", Lumen stores that PDF's text in the search index and permission to read that one file. Both are removed the first time Lumen runs after 7 days without opening it, or when you remove it. The file is never copied. For the last 8 PDFs that other apps let Lumen open only once, Lumen also remembers the name, address and time of opening, until newer ones replace them or you delete the search index.
 - **Reading progress:** the last page you viewed per document, stored locally.
 
 ## Data sent off your device

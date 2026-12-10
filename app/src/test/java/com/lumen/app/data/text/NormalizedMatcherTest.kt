@@ -166,8 +166,29 @@ class NormalizedMatcherTest {
 
     // @spec SEARCH-QRY-012
     @Test
-    fun tokensOf_eachWordMatchesAloneAsItDoesInTheQuery() {
-        assertEquals(listOf("C++", "F1", "visa"), NormalizedMatcher.tokensOf("C++ \"F-1 visa\" &"))
+    fun phrasesOf_foldsTheWords_andDropsLoneSymbols() {
+        assertEquals(
+            listOf(
+                listOf(NormalizedMatcher.Term("c", exact = true)),
+                listOf(NormalizedMatcher.Term("f1", exact = false), NormalizedMatcher.Term("visa", exact = false)),
+            ),
+            NormalizedMatcher.phrasesOf("C++ \"F-1 visa\" &"),
+        )
+    }
+
+    // @spec SEARCH-MATCH-001
+    @Test
+    fun laterPartOfAJoinedWord_matches() {
+        assertEquals(listOf("2024"), spansAsText("the 2019–2024 plan", "2024"))
+        assertEquals(listOf("2019–2024"), spansAsText("the 2019–2024 plan", "2019-2024"))
+    }
+
+    // @spec SEARCH-MATCH-002, SEARCH-MATCH-003
+    @Test
+    fun invisibleCharactersAndLetterForms_matchAsTheIndexReadsThem() {
+        assertEquals(listOf("infor\u00ADmation"), spansAsText("any infor\u00ADmation here", "information"))
+        assertEquals(listOf("ΛΟΓΟΣ"), spansAsText("ο ΛΟΓΟΣ του", "λόγος"))
+        assertEquals(listOf("10m²"), spansAsText("a room of 10m² here", "10m²"))
     }
 
     // @spec SEARCH-NOTE-001

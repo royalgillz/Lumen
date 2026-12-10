@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.lumen.app.data.db.entity.BookmarkEntity
 import com.lumen.app.data.db.entity.DocumentEntity
+import com.lumen.app.data.db.entity.ExternalOpenEntity
 import com.lumen.app.data.db.entity.PageEntity
 import com.lumen.app.data.db.entity.PageTextEntity
 import com.lumen.app.data.text.TextNormalizer
@@ -22,7 +23,7 @@ import org.junit.runner.RunWith
 
 /**
  * The ephemeral visibility split: externally-opened docs indexed under a TTL
- * are search-visible but invisible to every library surface, and the purge
+ * are search-visible but invisible to every library surface, and their expiry
  * removes their index rows without touching URI-keyed user data (bookmarks).
  */
 @RunWith(AndroidJUnit4::class)
@@ -74,7 +75,7 @@ class EphemeralDocumentDaoTest {
     private suspend fun insertPageWithText(docId: Long, text: String): Long {
         val pageId = db.pageDao().insert(PageEntity(docId = docId, pageNumber = 0))
         db.pageTextDao().insert(
-            PageTextEntity(pageId = pageId, text = text, textNorm = TextNormalizer.normalize(text))
+            PageTextEntity(pageId = pageId, text = text, textNorm = TextNormalizer.indexText(text))
         )
         return pageId
     }
@@ -191,20 +192,42 @@ class EphemeralDocumentDaoTest {
         assertNull(db.documentDao().getByUri(libUri)!!.ephemeralExpiresAt)
     }
 
-    // The purge deletes only expired ephemeral rows — pages and searchability go
-    // with them — and never touches permanent docs or still-live ephemerals.
+    // Documents past their expiry, and lasting access without a document that was
+    // not opened since [openedBefore].
     // @spec LIB-EXT-004
     @Test
-    fun purgeExpiredEphemeral_deletesOnlyExpiredRows_cascadingTheirIndex() = runTest {
+    fun expiredExternalUris_findsDocumentsAndLastingAccess() = runTest {
+        insertLibraryDoc("lib.pdf")
+        insertEphemeralDoc("live.pdf", expiresAt = 2_000)
+        insertEphemeralDoc("dead.pdf", expiresAt = 500)
+        fun open(name: String, at: Long, persisted: Boolean) =
+            ExternalOpenEntity("content://ext/$name", name, lastOpenedAt = at, persisted = persisted)
+        // Its document says how long it stays.
+        db.externalOpenDao().upsert(open("live.pdf", 100, persisted = true))
+        db.externalOpenDao().upsert(open("locked-old.pdf", 100, persisted = true))
+        db.externalOpenDao().upsert(open("locked-new.pdf", 900, persisted = true))
+        db.externalOpenDao().upsert(open("one-off.pdf", 100, persisted = false))
+
+        assertEquals(
+            setOf("content://ext/dead.pdf", "content://ext/locked-old.pdf"),
+            db.documentDao().expiredExternalUris(now = 1_000, openedBefore = 800).toSet(),
+        )
+    }
+
+    // Pages and searchability go with the row; a library document at the address stays.
+    // @spec LIB-EXT-004
+    @Test
+    fun deleteEphemeral_cascadesItsIndex_andSparesLibraryDocuments() = runTest {
+        insertLibraryDoc("lib.pdf")
         insertLibraryDoc("lib.pdf")
         val liveId = insertEphemeralDoc("live.pdf", expiresAt = 2_000)
         val deadId = insertEphemeralDoc("dead.pdf", expiresAt = 500)
         insertPageWithText(liveId, "still searchable content")
         insertPageWithText(deadId, "vanishing content")
 
-        val purged = db.documentDao().purgeExpiredEphemeral(now = 1_000)
+        db.documentDao().deleteEphemeral("content://ext/dead.pdf")
+        db.documentDao().deleteEphemeral("$tree/document/primary%3ADocs%2Flib.pdf")
 
-        assertEquals(1, purged)
         assertNull(db.documentDao().getByUri("content://ext/dead.pdf"))
         assertNotNull(db.documentDao().getByUri("content://ext/live.pdf"))
         assertNotNull(db.documentDao().getByUri("$tree/document/primary%3ADocs%2Flib.pdf"))
@@ -213,23 +236,43 @@ class EphemeralDocumentDaoTest {
         assertEquals(listOf(liveId), hits.map { it.docId })
     }
 
-    // Bookmarks are URI-keyed user data with no FK into documents — the TTL
-    // purge must leave them untouched. (Reading positions live in DataStore,
+    // Bookmarks are URI-keyed user data with no FK into documents — the
+    // deletion must leave them untouched. (Reading positions live in DataStore,
     // outside the database entirely.)
     // @spec LIB-EXT-004
     @Test
-    fun purgeExpiredEphemeral_sparesBookmarks() = runTest {
+    fun deleteEphemeral_sparesBookmarks() = runTest {
         insertEphemeralDoc("dead.pdf", expiresAt = 500)
         db.bookmarkDao().insert(
             BookmarkEntity(docUri = "content://ext/dead.pdf", pageNumber = 3, createdAt = 1L)
         )
 
-        db.documentDao().purgeExpiredEphemeral(now = 1_000)
+        db.documentDao().deleteEphemeral("content://ext/dead.pdf")
 
         assertNull(db.documentDao().getByUri("content://ext/dead.pdf"))
         assertEquals(
             1,
             db.bookmarkDao().observeForDocument("content://ext/dead.pdf").first().size,
+        )
+    }
+
+    // @spec VIEW-EXT-011
+    @Test
+    fun searchableUrisOfSize_listsIndexedAndKeptDocuments() = runTest {
+        suspend fun add(name: String, status: String, expiresAt: Long?) = db.documentDao().upsert(
+            DocumentEntity(
+                uri = "content://ext/$name", filename = name, status = status, sizeBytes = 10, ephemeralExpiresAt = expiresAt,
+            )
+        )
+        add("lib", "indexed", null)
+        add("lib-failed", "error", null)
+        add("kept-pending", "pending", 9_999)
+        add("self", "indexed", 9_999)
+        insertEphemeralDoc("other-size", expiresAt = 9_999)
+
+        assertEquals(
+            setOf("content://ext/lib", "content://ext/kept-pending"),
+            db.documentDao().searchableUrisOfSize(10, exceptUri = "content://ext/self").toSet(),
         )
     }
 }

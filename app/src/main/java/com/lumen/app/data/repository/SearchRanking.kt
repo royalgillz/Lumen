@@ -1,6 +1,7 @@
 package com.lumen.app.data.repository
 
 import com.lumen.app.data.text.NormalizedMatcher
+import com.lumen.app.data.text.TextNormalizer
 import com.lumen.app.domain.model.ScorerVariant
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -145,8 +146,8 @@ internal object SearchRanking {
         var at = name.indexOf(token)
         while (at >= 0) {
             val end = at + token.length
-            val startsWord = at == 0 || !name[at - 1].isLetterOrDigit()
-            val endsWord = end == name.length || !name[end].isLetterOrDigit()
+            val startsWord = at == 0 || !TextNormalizer.isWordChar(name[at - 1])
+            val endsWord = end == name.length || !TextNormalizer.isWordChar(name[end])
             if (startsWord && (endsWord || token.length > 2)) return true
             at = name.indexOf(token, at + 1)
         }

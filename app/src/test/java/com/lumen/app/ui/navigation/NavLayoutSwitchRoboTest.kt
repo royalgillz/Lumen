@@ -306,6 +306,31 @@ class NavLayoutSwitchRoboTest {
         assertEquals(Screen.Search.route, h.capture.currentEntry?.destination?.route)
     }
 
+    // @spec VIEW-EXT-012
+    @Test
+    fun replacingTheViewer_happensOnceAndOnlyWhileItIsOpen() {
+        val h = setHarness(NavLayoutMode.THREE_TAB)
+        rule.runOnIdle { h.capture.navController!!.navigate("viewer/doc1") }
+        rule.waitForIdle()
+        fun shown() = h.capture.navController!!.currentBackStackEntry!!
+
+        val first = shown()
+        rule.runOnIdle {
+            h.capture.navController!!.replaceScreen(first, "viewer/doc2")
+            h.capture.navController!!.replaceScreen(first, "viewer/doc3")
+        }
+        rule.waitForIdle()
+        assertEquals("doc2", shown().arguments?.getString("uri"))
+
+        val second = shown()
+        rule.runOnIdle {
+            h.capture.navController!!.closeScreen("viewer/{uri}")
+            h.capture.navController!!.replaceScreen(second, "viewer/doc3")
+        }
+        rule.waitForIdle()
+        assertEquals("the viewer is not on the stack twice", Screen.Search.route, shown().destination.route)
+    }
+
     // @spec SEARCH-ENTRY-008
     @Test
     fun searchDelivery_overAViewerOnTheHome_showsTheHome() {

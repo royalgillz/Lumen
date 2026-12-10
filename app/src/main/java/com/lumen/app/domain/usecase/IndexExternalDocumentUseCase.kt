@@ -5,6 +5,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.WorkManager
 import com.lumen.app.data.db.dao.DocumentDao
 import com.lumen.app.data.db.entity.DocumentEntity
+import com.lumen.app.worker.DocumentIndexer
 import com.lumen.app.worker.IndexWorker
 import javax.inject.Inject
 
@@ -62,7 +63,7 @@ class IndexExternalDocumentUseCase @Inject constructor(
 }
 
 enum class ExternalIndexAction {
-    /** Indexed and alive: restamp `ephemeralExpiresAt` = now + 7 days, nothing else. */
+    /** Indexed, or given up: restamp `ephemeralExpiresAt` = now + 7 days, nothing else. */
     BUMP_TTL,
     /** No usable index rows: enqueue the single-document ephemeral pass. */
     ENQUEUE,
@@ -74,12 +75,15 @@ enum class ExternalIndexAction {
 /**
  * Pure decision half of [IndexExternalDocumentUseCase]. An ephemeral row that
  * exists but never reached `indexed` (error, encrypted, interrupted mid-pass)
- * re-enqueues — the fresh pass restamps the TTL itself, so no bump here.
+ * re-enqueues — the fresh pass restamps the TTL itself, so no bump here. Once a
+ * failed document has used its attempts, only the user can start another pass.
  */
 // @spec LIB-EXT-016
 internal fun externalIndexAction(existing: DocumentEntity?): ExternalIndexAction = when {
     existing == null -> ExternalIndexAction.ENQUEUE
     existing.ephemeralExpiresAt == null -> ExternalIndexAction.SKIP_LIBRARY_DOC
     existing.status == DocumentEntity.STATUS_INDEXED -> ExternalIndexAction.BUMP_TTL
+    existing.status == DocumentEntity.STATUS_ERROR &&
+        existing.indexAttempts >= DocumentIndexer.MAX_ATTEMPTS -> ExternalIndexAction.BUMP_TTL
     else -> ExternalIndexAction.ENQUEUE
 }

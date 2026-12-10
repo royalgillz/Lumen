@@ -12,7 +12,7 @@ import kotlinx.coroutines.flow.Flow
 interface ExternalOpenDao {
 
     companion object {
-        /** The merged recents list caps at 8; older external rows can never surface. */
+        /** How many one-off opens are remembered, and how many rows the recents list shows. */
         const val KEEP = 8
     }
 
@@ -34,14 +34,11 @@ interface ExternalOpenDao {
     @Query("SELECT * FROM external_opens WHERE docUri = :docUri LIMIT 1")
     suspend fun getByUri(docUri: String): ExternalOpenEntity?
 
-    // LIMIT -1 OFFSET n: everything past the n best-ranked rows. Eviction is
-    // expired-first: an accessLost row holds no living access to protect, so
-    // the cap must never evict a live row (releasing its kept grant) while a
-    // newer expired row survives — live rows rank ahead of expired ones, and
-    // newest-first within each band.
+    // LIMIT -1 OFFSET n: everything past the n best-ranked one-off opens, expired
+    // ones first. Rows with lasting access leave after 7 days instead (LIB-EXT-004).
     // @spec LIB-EXT-002
     @Query(
-        """SELECT docUri FROM external_opens
+        """SELECT docUri FROM external_opens WHERE persisted = 0
            ORDER BY accessLost ASC, lastOpenedAt DESC LIMIT -1 OFFSET :keep"""
     )
     suspend fun urisBeyond(keep: Int): List<String>
@@ -78,8 +75,12 @@ interface ExternalOpenDao {
         return pruned
     }
 
+    // Only what can be opened again: a one-off permission is usually gone by now.
     // @spec SEARCH-UI-004
-    @Query("SELECT * FROM external_opens ORDER BY lastOpenedAt DESC LIMIT :limit")
+    @Query(
+        "SELECT * FROM external_opens WHERE persisted = 1 AND accessLost = 0 " +
+            "ORDER BY lastOpenedAt DESC LIMIT :limit"
+    )
     fun observeRecent(limit: Int = KEEP): Flow<List<ExternalOpenEntity>>
 
     // Access-loss self-heal, persisted rows only: a held grant that fails means

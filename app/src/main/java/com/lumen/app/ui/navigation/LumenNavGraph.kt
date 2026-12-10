@@ -371,12 +371,10 @@ private fun LumenScaffold(
                     // process restore reopen the renamed file.
                     // @spec LIB-REN-008
                     onRenamed = { newUri, newFilename, currentPage ->
-                        navController.navigate(
-                            pdfViewerRoute(newUri, page = currentPage, filename = newFilename)
-                        ) {
-                            popUpTo(PDF_VIEWER_ROUTE) { inclusive = true }
-                            launchSingleTop = true
-                        }
+                        navController.replaceScreen(
+                            backStackEntry,
+                            pdfViewerRoute(newUri, page = currentPage, filename = newFilename),
+                        )
                     },
                 )
             }

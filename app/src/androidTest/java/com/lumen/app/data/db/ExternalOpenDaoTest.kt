@@ -38,7 +38,10 @@ class ExternalOpenDaoTest {
     )
 
     private suspend fun row(name: String): ExternalOpenEntity =
-        db.externalOpenDao().observeRecent(8).first().single { it.displayName == name }
+        db.externalOpenDao().getByUri("content://ext/$name")!!
+
+    private suspend fun rows(): List<ExternalOpenEntity> =
+        db.externalOpenDao().getAllUris().map { db.externalOpenDao().getByUri(it)!! }.sortedByDescending { it.lastOpenedAt }
 
     // @spec LIB-REC-001
     @Test
@@ -46,7 +49,7 @@ class ExternalOpenDaoTest {
         db.externalOpenDao().recordOpen(open("a.pdf", 100))
         db.externalOpenDao().recordOpen(open("a.pdf", 200))
 
-        val rows = db.externalOpenDao().observeRecent(8).first()
+        val rows = rows()
         assertEquals(1, rows.size)
         assertEquals(200L, rows[0].lastOpenedAt)
     }
@@ -61,18 +64,17 @@ class ExternalOpenDaoTest {
         val pruned = db.externalOpenDao().recordOpen(open("doc9.pdf", 100))
 
         assertEquals(listOf("content://ext/doc0.pdf"), pruned)
-        val rows = db.externalOpenDao().observeRecent(8).first()
+        val rows = rows()
         assertEquals(8, rows.size)
         assertEquals("doc9.pdf", rows[0].displayName)
         assertTrue(rows.none { it.displayName == "doc0.pdf" })
     }
 
-    // Eviction is expired-first: the cap must never evict a live row (whose
-    // kept-access grant would be released) while a newer expired row survives.
+    // Eviction is expired-first: a live row outlasts a newer expired one.
     // @spec LIB-EXT-002
     @Test
     fun recordOpen_prunesExpiredRowsBeforeAnyLiveRow() = runTest {
-        repeat(8) { i -> db.externalOpenDao().recordOpen(open("doc$i.pdf", i + 1L, persisted = true)) }
+        repeat(8) { i -> db.externalOpenDao().recordOpen(open("doc$i.pdf", i + 1L)) }
         // The NEWEST row goes expired; the oldest live rows stay older than it.
         db.externalOpenDao().markAccessLost("content://ext/doc7.pdf")
 
@@ -80,9 +82,31 @@ class ExternalOpenDaoTest {
 
         // The expired doc7 is evicted, not the older-but-live doc0.
         assertEquals(listOf("content://ext/doc7.pdf"), pruned)
-        val rows = db.externalOpenDao().observeRecent(8).first()
+        val rows = rows()
         assertTrue(rows.any { it.displayName == "doc0.pdf" })
         assertTrue(rows.none { it.displayName == "doc7.pdf" })
+    }
+
+    // Lasting access ends after 7 days, never because other PDFs were opened.
+    // @spec LIB-EXT-002
+    @Test
+    fun recordOpen_neverPrunesARowWithLastingAccess() = runTest {
+        db.externalOpenDao().recordOpen(open("kept.pdf", 1, persisted = true))
+
+        repeat(20) { i -> db.externalOpenDao().recordOpen(open("doc$i.pdf", i + 2L)) }
+
+        assertTrue(row("kept.pdf").persisted)
+        assertEquals(9, rows().size)
+    }
+
+    // @spec SEARCH-UI-004
+    @Test
+    fun observeRecent_listsOnlyWhatCanBeOpenedAgain() = runTest {
+        db.externalOpenDao().upsert(open("kept.pdf", 1, persisted = true))
+        db.externalOpenDao().upsert(open("lost.pdf", 2, persisted = true).copy(accessLost = true))
+        repeat(8) { i -> db.externalOpenDao().upsert(open("doc$i.pdf", i + 3L)) }
+
+        assertEquals(listOf("kept.pdf"), db.externalOpenDao().observeRecent(8).first().map { it.displayName })
     }
 
     // A clock that moved backwards must never make the document being opened
@@ -96,7 +120,7 @@ class ExternalOpenDaoTest {
         val pruned = db.externalOpenDao().recordOpen(open("new.pdf", 5))
 
         assertEquals(listOf("content://ext/doc0.pdf"), pruned)
-        val rows = db.externalOpenDao().observeRecent(8).first()
+        val rows = rows()
         assertEquals("new.pdf", rows[0].displayName)
         assertTrue(rows.none { it.displayName == "new.pdf" && it.lastOpenedAt <= 1007L })
     }
@@ -111,7 +135,7 @@ class ExternalOpenDaoTest {
 
         assertEquals(
             listOf("a.pdf", "b.pdf"),
-            db.externalOpenDao().observeRecent(8).first().map { it.displayName },
+            rows().map { it.displayName },
         )
     }
 
@@ -120,9 +144,9 @@ class ExternalOpenDaoTest {
     fun observeRecent_ordersByLastOpenedDescending() = runTest {
         // upsert, not recordOpen: that one restamps an open that looks older than
         // the newest row (LIB-REC-008).
-        db.externalOpenDao().upsert(open("older.pdf", 10))
-        db.externalOpenDao().upsert(open("newest.pdf", 30))
-        db.externalOpenDao().upsert(open("mid.pdf", 20))
+        db.externalOpenDao().upsert(open("older.pdf", 10, persisted = true))
+        db.externalOpenDao().upsert(open("newest.pdf", 30, persisted = true))
+        db.externalOpenDao().upsert(open("mid.pdf", 20, persisted = true))
 
         assertEquals(
             listOf("newest.pdf", "mid.pdf", "older.pdf"),
@@ -141,7 +165,7 @@ class ExternalOpenDaoTest {
 
         assertEquals(
             listOf("alive.pdf"),
-            db.externalOpenDao().observeRecent(8).first().map { it.displayName },
+            rows().map { it.displayName },
         )
     }
 
@@ -167,7 +191,7 @@ class ExternalOpenDaoTest {
 
         assertTrue(row("dead.pdf").accessLost)
         assertTrue(!row("alive.pdf").accessLost)
-        assertEquals(2, db.externalOpenDao().observeRecent(8).first().size)
+        assertEquals(2, rows().size)
     }
 
     // A successful open is the proof access works again.
@@ -235,6 +259,6 @@ class ExternalOpenDaoTest {
         )
 
         db.externalOpenDao().deleteAll()
-        assertTrue(db.externalOpenDao().observeRecent(8).first().isEmpty())
+        assertTrue(rows().isEmpty())
     }
 }

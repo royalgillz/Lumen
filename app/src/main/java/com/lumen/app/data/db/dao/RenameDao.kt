@@ -24,17 +24,6 @@ interface RenameDao {
     @Query("UPDATE bookmarks SET docUri = :newUri WHERE docUri = :oldUri")
     suspend fun rekeyBookmarks(oldUri: String, newUri: String)
 
-    // Keep-access merge (never used by file renames): the new URI may already
-    // hold this same document's bookmarks from an earlier session — pages it
-    // has win the collision (their notes survive); only the old URI's
-    // non-colliding bookmarks re-key.
-    // @spec LIB-EXT-017
-    @Query(
-        """DELETE FROM bookmarks WHERE docUri = :oldUri
-           AND pageNumber IN (SELECT pageNumber FROM bookmarks WHERE docUri = :newUri)"""
-    )
-    suspend fun deleteBookmarksCollidingAt(oldUri: String, newUri: String)
-
     // derivedTitle resets to the attempted sentinel: a stale derivation must
     // not shadow the name the user just gave the file.
     @Query("UPDATE documents SET uri = :newUri, filename = :newFilename, derivedTitle = '' WHERE uri = :oldUri")

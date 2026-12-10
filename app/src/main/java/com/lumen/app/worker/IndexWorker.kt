@@ -25,6 +25,7 @@ import com.lumen.app.data.fs.PdfScanner
 import com.lumen.app.data.fs.caseRenameTempTarget
 import com.lumen.app.data.ocr.OcrBusyException
 import com.lumen.app.data.repository.LibraryRepository
+import com.lumen.app.domain.usecase.ExternalDocuments
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import kotlinx.coroutines.CancellationException
@@ -42,6 +43,7 @@ class IndexWorker @AssistedInject constructor(
     private val documentIndexer: DocumentIndexer,
     private val documentDao: DocumentDao,
     private val libraryRepository: LibraryRepository,
+    private val externalDocuments: ExternalDocuments,
 ) : CoroutineWorker(context, workerParams) {
 
     override suspend fun doWork(): Result = try {
@@ -80,11 +82,11 @@ class IndexWorker @AssistedInject constructor(
                 .forEach { documentDao.requestReindex(it.id) }
         }
 
-        // Every normal folder pass starts by sweeping expired ephemeral docs —
+        // Every normal folder pass starts by sweeping expired external docs —
         // a cheap no-op when nothing expired, and it keeps TTL enforcement
         // from depending on any single trigger point.
         // @spec LIB-EXT-015
-        documentDao.purgeExpiredEphemeral(System.currentTimeMillis())
+        externalDocuments.forgetExpired(System.currentTimeMillis())
 
         if (!showProgress("Scanning for PDFs…")) return@withContext Result.retry()
 
@@ -118,6 +120,9 @@ class IndexWorker @AssistedInject constructor(
             }
         }
 
+        // Last, so that a kept PDF stays in search while the folder is being read.
+        // @spec LIB-EXT-022
+        externalDocuments.handOverTo(folderUri.toString())
         Result.success()
     }
 
@@ -249,15 +254,8 @@ class IndexWorker @AssistedInject constructor(
     /** Metadata for a single external document, queried directly (no tree to
      *  scan). Null when the resolver can't see the document any more. */
     private fun queryExternalPdf(docUri: Uri): PdfFile? = runCatching {
-        context.contentResolver.query(
-            docUri,
-            arrayOf(
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
-                DocumentsContract.Document.COLUMN_SIZE,
-            ),
-            null, null, null,
-        )?.use { c ->
+        // No projection: some providers fail on a column they don't have.
+        context.contentResolver.query(docUri, null, null, null, null)?.use { c ->
             if (!c.moveToFirst()) return@use null
             val nameCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
             val modCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)

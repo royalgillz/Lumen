@@ -20,6 +20,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -728,6 +730,7 @@ private fun statusLabel(doc: DocumentEntity): String {
     return base + indexedAgo
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DocumentDetailSheet(
     doc: DocumentEntity,
@@ -738,6 +741,7 @@ private fun DocumentDetailSheet(
     onOpenPdf: () -> Unit,
     onOpenAtPage: (Int) -> Unit,
     onRename: () -> Unit,
+    onRemove: () -> Unit,
     onDismiss: () -> Unit,
     // Hidden when the sheet is opened from inside the viewer (LIB-REN-007).
     showOpenAction: Boolean = true,
@@ -792,12 +796,20 @@ private fun DocumentDetailSheet(
         // ("Microsoft Office User") is honest information here.
         // @spec LIB-TTL-014
         doc.author?.takeIf { it.isNotBlank() }?.let { DetailRow("Author", it) }
+        // @spec LIB-EXT-024
+        doc.ephemeralExpiresAt?.let { expiresAt ->
+            DetailRow("Location", "From another app")
+            if (doc.status == DocumentEntity.STATUS_INDEXED) {
+                DetailRow("Searchable until", java.text.SimpleDateFormat("MMM d, yyyy", java.util.Locale.getDefault()).format(java.util.Date(expiresAt)))
+            }
+        }
         // Where the file lives, with a best-effort jump to that folder in the
-        // system Files app — indexed documents always have a real containing
+        // system Files app — library documents always have a real containing
         // folder, so the row only hides on an underivable (malformed) URI.
         // @spec LIB-LOC-001, LIB-LOC-002
         val folderPath = remember(doc.uri) {
-            com.lumen.app.data.fs.DocumentLocations.folderDisplayPath(doc.uri)
+            if (doc.ephemeralExpiresAt != null) null
+            else com.lumen.app.data.fs.DocumentLocations.folderDisplayPath(doc.uri)
         }
         if (folderPath != null) {
             val context = LocalContext.current
@@ -895,7 +907,10 @@ private fun DocumentDetailSheet(
         }
 
         Spacer(Modifier.height(20.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             if (showOpenAction) {
                 Surface(
                     onClick = onOpenPdf,
@@ -948,6 +963,23 @@ private fun DocumentDetailSheet(
                 ) {
                     Icon(Icons.Default.Edit, null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurface)
                     Text("Rename", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface)
+                }
+            }
+            // @spec LIB-EXT-023, LIB-EXT-024
+            if (doc.ephemeralExpiresAt != null) {
+                Surface(
+                    onClick = onRemove,
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(Icons.Default.Delete, null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurface)
+                        Text("Remove from Lumen", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface)
+                    }
                 }
             }
         }
@@ -1392,6 +1424,10 @@ internal fun LibraryDocumentSheetHost(
                     viewModel.hideDocumentDetail()
                 },
                 onRename = { renameTargetUri = selectedDocument?.uri },
+                onRemove = {
+                    selectedDocument?.let { viewModel.removeExternal(it.uri) }
+                    viewModel.hideDocumentDetail()
+                },
                 onDismiss = { viewModel.hideDocumentDetail() },
                 showOpenAction = showOpenAction,
             )

@@ -16,7 +16,6 @@ class SearchUseCase @Inject constructor(
         variant: ScorerVariant = ScorerVariant.DEFAULT,
     ): SearchRepository.Output {
         val trimmed = raw.trim()
-        if (trimmed.length < 2) return SearchRepository.Output(emptyList(), false)
         val query = FtsQuerySanitizer.sanitize(trimmed)
             ?: return SearchRepository.Output(emptyList(), false)
         return searchRepository.search(trimmed, query, filters, variant)

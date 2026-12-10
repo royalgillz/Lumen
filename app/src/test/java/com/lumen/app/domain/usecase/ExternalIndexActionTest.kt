@@ -15,6 +15,7 @@ class ExternalIndexActionTest {
         status: String,
         ephemeralExpiresAt: Long?,
         treeUri: String = "",
+        attempts: Int = 0,
     ) = DocumentEntity(
         id = 7,
         uri = "content://com.android.externalstorage.documents/document/primary%3ADownload%2Fa.pdf",
@@ -22,6 +23,7 @@ class ExternalIndexActionTest {
         treeUri = treeUri,
         status = status,
         ephemeralExpiresAt = ephemeralExpiresAt,
+        indexAttempts = attempts,
     )
 
     // @spec LIB-EXT-016
@@ -65,6 +67,17 @@ class ExternalIndexActionTest {
                 externalIndexAction(doc(status, ephemeralExpiresAt = 123L)),
             )
         }
+    }
+
+    // @spec LIB-EXT-016
+    @Test
+    fun givenUpRow_onlyRestartsItsDays() {
+        fun action(status: String, attempts: Int) =
+            externalIndexAction(doc(status, ephemeralExpiresAt = 123L, attempts = attempts))
+        assertEquals(ExternalIndexAction.BUMP_TTL, action(DocumentEntity.STATUS_ERROR, 3))
+        assertEquals(ExternalIndexAction.ENQUEUE, action(DocumentEntity.STATUS_ERROR, 2))
+        // This pass gives up the page that stops it, and finishes.
+        assertEquals(ExternalIndexAction.ENQUEUE, action(DocumentEntity.STATUS_INDEXING, 3))
     }
 
     // @spec LIB-EXT-016

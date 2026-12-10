@@ -18,6 +18,7 @@ import com.lumen.app.data.fs.SafRepository
 import com.lumen.app.data.repository.LibraryRepository
 import com.lumen.app.di.ApplicationScope
 import com.lumen.app.domain.usecase.AddFolderUseCase
+import com.lumen.app.domain.usecase.ExternalDocuments
 import com.lumen.app.domain.usecase.RenameDocumentFileUseCase
 import com.lumen.app.ui.common.folderDisplayName
 import com.lumen.app.worker.IndexWorker
@@ -48,6 +49,7 @@ class LibraryViewModel @Inject constructor(
     private val documentTitleDao: DocumentTitleDao,
     private val safRepository: SafRepository,
     private val renameDocumentFileUseCase: RenameDocumentFileUseCase,
+    private val externalDocuments: ExternalDocuments,
     @ApplicationScope private val appScope: CoroutineScope,
 ) : ViewModel() {
 
@@ -171,6 +173,16 @@ class LibraryViewModel @Inject constructor(
 
     fun showDocumentDetail(doc: DocumentEntity) { selectedDocument.value = doc }
     fun hideDocumentDetail() { selectedDocument.value = null }
+
+    /** "Remove from Lumen" for a PDF from another app. */
+    // @spec LIB-EXT-023
+    fun removeExternal(uri: String) {
+        appScope.launch {
+            runCatching { externalDocuments.remove(uri) }
+                .onSuccess { _notice.value = "Removed from Lumen. The file itself was not deleted." }
+                .onFailure { _notice.value = "Couldn't remove this PDF" }
+        }
+    }
 
     /** Detail sheet from surfaces that hold only a URI (search results, viewer). */
     // @spec LIB-REN-007

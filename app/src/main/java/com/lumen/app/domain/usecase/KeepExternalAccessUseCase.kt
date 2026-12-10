@@ -3,14 +3,13 @@ package com.lumen.app.domain.usecase
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.room.withTransaction
 import com.lumen.app.data.db.LumenDatabase
 import com.lumen.app.data.db.dao.DocumentDao
-import com.lumen.app.data.db.dao.DocumentTitleDao
 import com.lumen.app.data.db.dao.ExternalOpenDao
-import com.lumen.app.data.db.dao.RenameDao
-import com.lumen.app.data.db.entity.DocumentTitleEntity
+import com.lumen.app.data.db.entity.DocumentEntity
 import com.lumen.app.data.db.entity.ExternalOpenEntity
 import com.lumen.app.data.fs.DocumentLocations
 import com.lumen.app.data.fs.SafRepository
@@ -25,24 +24,23 @@ import javax.inject.Inject
 /**
  * Handles the ACTION_OPEN_DOCUMENT result of a per-file keep-access offer: the
  * user re-picked the document so Lumen can hold a persistable grant. The picked
- * URI is taken as a persisted read grant, then classified against the original
- * external URI:
+ * URI is classified against the original external URI — by provider identity, else
+ * by contents — and taken as a persisted read grant:
  *
  *  - same URI: the grant lands on the row Lumen already has — mark it persisted
  *    and start the ephemeral index.
  *  - same provider document under a different URI (providers are free to hand a
  *    new URI form for the same file): every URI-keyed store MERGES onto the new
  *    URI — external-opens row (display name preserved, now persisted), bookmarks
- *    (pages the new URI already holds win the collision), custom title (moved
- *    only when the old URI has one), reading position (old wins; the new URI's
- *    survives when the old had none) — then the ephemeral index runs under the
- *    new URI. The new URI may already carry THIS document's own data from an
- *    earlier session, so nothing under it is ever purged wholesale.
+ *    and custom title (DocumentDao.moveUserData), reading position (old wins; the
+ *    new URI's survives when the old had none) — then the ephemeral index runs
+ *    under the new URI. The new URI may already carry THIS document's own data
+ *    from an earlier session, so nothing under it is ever purged wholesale.
  *  - a genuinely different document: recorded as a fresh persisted external open;
  *    the original row is not touched (its honest expired state stands).
  *
  * A pick that a library folder already covers is not an external document to
- * keep: no external row, no ephemeral index — the folder machinery owns it.
+ * keep: no grant, no external row, no ephemeral index — the folder machinery owns it.
  * On a post-grant failure the taken grant is released again unless a persisted
  * row already claims it.
  */
@@ -52,10 +50,10 @@ class KeepExternalAccessUseCase @Inject constructor(
     private val database: LumenDatabase,
     private val externalOpenDao: ExternalOpenDao,
     private val documentDao: DocumentDao,
-    private val documentTitleDao: DocumentTitleDao,
-    private val renameDao: RenameDao,
     private val safRepository: SafRepository,
     private val indexExternalDocument: IndexExternalDocumentUseCase,
+    private val externalDocuments: ExternalDocuments,
+    private val indexLibrary: IndexLibraryUseCase,
 ) {
 
     sealed class Result {
@@ -65,10 +63,13 @@ class KeepExternalAccessUseCase @Inject constructor(
         data class Rekeyed(val newUri: String) : Result()
         /** The user picked a different file; recorded as a fresh open. */
         data class DifferentDocument(val newUri: String) : Result()
+        /** Lumen has the file already, at [uri]; [sameDocument] unless the user picked another one. */
+        data class AlreadySearchable(val uri: String, val sameDocument: Boolean) : Result()
         data class Failed(val message: String) : Result()
     }
 
-    suspend operator fun invoke(originalUri: String, pickedUri: Uri): Result =
+    /** @param originalName the original's display name; by default the one recorded for it. */
+    suspend operator fun invoke(originalUri: String, pickedUri: Uri, originalName: String? = null): Result =
         withContext(Dispatchers.IO) {
             val picked = pickedUri.toString()
             // All external_opens writes and paired grant operations serialize
@@ -84,7 +85,11 @@ class KeepExternalAccessUseCase @Inject constructor(
             // committed state.
             // @spec LIB-EXT-017
             try {
+                val pick = classify(originalUri, pickedUri, originalName)
                 ExternalOpensGate.mutex.withLock {
+                    safRepository.liveLibraryTreeCovering(picked)?.let { tree ->
+                        return@withLock useLibraryCopy(originalUri, picked, tree, pick)
+                    }
                     try {
                         context.contentResolver.takePersistableUriPermission(
                             pickedUri,
@@ -93,57 +98,21 @@ class KeepExternalAccessUseCase @Inject constructor(
                     } catch (_: SecurityException) {
                         return@withLock Result.Failed("Couldn't keep access to this file.")
                     }
-                    // Providers routinely hand a different id FORM for the same
-                    // file on re-pick (Downloads "msf:" ids vs external-storage
-                    // paths). A strict id mismatch whose display name matches
-                    // the original row's is treated as the same document, so
-                    // the expired row re-keys instead of leaving a duplicate
-                    // that keeps re-opening the picker; the merge semantics
-                    // make a rare false name match safe — nothing is purged.
-                    // @spec LIB-EXT-017
-                    val pick = classifyKeepAccessPick(originalUri, picked).let { base ->
-                        if (base != KeepAccessPick.DIFFERENT_DOCUMENT) return@let base
-                        val originalName = externalOpenDao.getByUri(originalUri)?.displayName
-                        val pickedName = queryDisplayName(pickedUri)
-                        if (originalName != null && pickedName != null &&
-                            originalName.equals(pickedName, ignoreCase = true)
-                        ) KeepAccessPick.SAME_DOCUMENT else base
-                    }
-                    // A pick a library folder covers is not an external document
-                    // to keep: the folder pass owns its index, the library row
-                    // its recency. The doc-form grant just taken is deliberately
-                    // RETAINED — it is what makes the picked URI openable right
-                    // now; the next open's library-identity reconciliation
-                    // releases it once recency lands on the library row
-                    // (VIEW-EXT-002).
-                    // @spec LIB-EXT-017
-                    if (safRepository.anyLiveLibraryTreeCovers(picked)) {
-                        if (pick != KeepAccessPick.DIFFERENT_DOCUMENT) {
-                            // The original external row's job is done — the
-                            // library owns this document now; a leftover
-                            // ephemeral index row would double-list search.
-                            externalOpenDao.delete(originalUri)
-                            documentDao.getByUri(originalUri)?.let { doc ->
-                                if (doc.ephemeralExpiresAt != null) documentDao.delete(doc.id)
-                            }
-                        }
-                        return@withLock Result.DifferentDocument(picked)
-                    }
                     when (pick) {
                         KeepAccessPick.SAME_URI -> {
                             val row = ensureRow(originalUri)
                             externalOpenDao.markPersisted(originalUri)
-                            indexExternalDocument(originalUri, grantPersists = true, displayName = row.displayName)
+                            index(originalUri, row.displayName)
                             Result.Kept(originalUri)
                         }
                         KeepAccessPick.SAME_DOCUMENT -> {
                             val name = rekeyTo(originalUri, picked)
-                            indexExternalDocument(picked, grantPersists = true, displayName = name)
+                            index(picked, name)
                             Result.Rekeyed(picked)
                         }
                         KeepAccessPick.DIFFERENT_DOCUMENT -> {
                             val name = recordFreshOpen(picked)
-                            indexExternalDocument(picked, grantPersists = true, displayName = name)
+                            index(picked, name)
                             Result.DifferentDocument(picked)
                         }
                     }
@@ -163,6 +132,42 @@ class KeepExternalAccessUseCase @Inject constructor(
             }
         }
 
+    // Reads both files, on the picker's own temporary access: before the gate.
+    // @spec LIB-EXT-017
+    private suspend fun classify(originalUri: String, pickedUri: Uri, originalName: String?): KeepAccessPick {
+        val base = classifyKeepAccessPick(originalUri, pickedUri.toString())
+        if (base != KeepAccessPick.DIFFERENT_DOCUMENT) return base
+        return resolvePick(
+            base,
+            externalDocuments.sameContents(Uri.parse(originalUri), pickedUri),
+            originalName ?: externalOpenDao.getByUri(originalUri)?.displayName,
+            queryDisplayName(pickedUri),
+        )
+    }
+
+    /** The picked file lies in the library folder [tree], which can read it without a grant of its own. */
+    // @spec LIB-EXT-017
+    private suspend fun useLibraryCopy(
+        originalUri: String, picked: String, tree: String, pick: KeepAccessPick,
+    ): Result {
+        val libraryUri = DocumentsContract.buildDocumentUriUsingTree(
+            Uri.parse(tree), DocumentLocations.documentIdOf(picked),
+        ).toString()
+        val sameDocument = pick != KeepAccessPick.DIFFERENT_DOCUMENT
+        if (sameDocument) externalDocuments.handOver(originalUri, libraryUri)
+        // Not scanned yet: now, not at the next automatic check.
+        if (documentDao.getByUri(libraryUri) == null) indexLibrary.again(Uri.parse(tree))
+        return Result.AlreadySearchable(libraryUri, sameDocument)
+    }
+
+    // Choosing the file again gives a failed document its attempts back.
+    // @spec LIB-EXT-016
+    private suspend fun index(uri: String, displayName: String) {
+        documentDao.getByUri(uri)?.takeIf { it.status == DocumentEntity.STATUS_ERROR }
+            ?.let { documentDao.requestReindex(it.id) }
+        indexExternalDocument(uri, grantPersists = true, displayName = displayName)
+    }
+
     /** The row the grant now belongs to — recorded fresh when pruning removed
      *  it meanwhile, so the persisted grant is always discoverable through an
      *  external_opens row (the unrecorded-grant release must never revoke it). */
@@ -173,7 +178,7 @@ class KeepExternalAccessUseCase @Inject constructor(
             lastOpenedAt = System.currentTimeMillis(),
             persisted = true,
         ).also { fresh ->
-            externalOpenDao.recordOpen(fresh).forEach { safRepository.releasePersistedRead(it) }
+            externalOpenDao.recordOpen(fresh).forEach { externalDocuments.forget(it) }
         }
 
     /**
@@ -182,12 +187,11 @@ class KeepExternalAccessUseCase @Inject constructor(
      * the new URI belonged to a dead file that previously owned that path — in
      * a keep-access re-pick, the new URI may hold THIS document's own bookmarks,
      * title, and reading position from an earlier session under that URI form,
-     * and purging them would destroy the user's data. Colliding bookmark pages
-     * keep the new URI's entry (and its note); the title moves only when the
-     * old URI has one; the reading position merges after the transaction (a
-     * DataStore hiccup there must not fail an already-committed rekey). Any
-     * ephemeral documents row at the old URI is dropped rather than re-keyed —
-     * the fresh pass under the new URI rebuilds it.
+     * and purging them would destroy the user's data. The reading position merges
+     * after the transaction (a DataStore hiccup there must not fail an
+     * already-committed rekey). The old URI is forgotten last: any ephemeral
+     * documents row there is dropped rather than re-keyed — the fresh pass under
+     * the new URI rebuilds it.
      *
      * When pruning removed the old row meanwhile, a fresh persisted row is
      * recorded at the new URI instead (the ensureRow rule: the grant just taken
@@ -197,33 +201,16 @@ class KeepExternalAccessUseCase @Inject constructor(
     private suspend fun rekeyTo(oldUri: String, newUri: String): String {
         val old = database.withTransaction {
             val existing = externalOpenDao.getByUri(oldUri)
-            // Recents row: delete + insert preserving display name and recency,
-            // now persisted; accessLost clears — the grant in hand is proof.
+            // Recents row: display name and recency preserved, now persisted; accessLost clears — the grant in hand is proof.
             if (existing != null) {
-                externalOpenDao.delete(oldUri)
                 externalOpenDao.upsert(
                     existing.copy(docUri = newUri, persisted = true, accessLost = false)
                 )
             }
-            // Bookmarks: merge — new-URI pages win the collision, the rest
-            // re-key.
-            renameDao.deleteBookmarksCollidingAt(oldUri, newUri)
-            renameDao.rekeyBookmarks(oldUri, newUri)
-            // Custom title: move only when the old URI actually has one — never
-            // wipe a title the new URI already carries for this same document.
-            documentTitleDao.getTitle(oldUri)?.let { title ->
-                documentTitleDao.delete(newUri)
-                documentTitleDao.delete(oldUri)
-                documentTitleDao.upsert(DocumentTitleEntity(docUri = newUri, title = title))
-            }
-            // Ephemeral index rows at the dead URI: unreachable by the new
-            // pass, so drop now instead of leaving them to the TTL purge —
-            // search must not double-list the document meanwhile.
-            documentDao.getByUri(oldUri)?.let { doc ->
-                if (doc.ephemeralExpiresAt != null) documentDao.delete(doc.id)
-            }
+            documentDao.moveUserData(oldUri, newUri, newTree = "")
             existing
         }
+        externalDocuments.moved(oldUri, newUri)
         try {
             safRepository.mergeLastPage(oldUri, newUri)
         } catch (e: CancellationException) {
@@ -232,6 +219,7 @@ class KeepExternalAccessUseCase @Inject constructor(
             // The DB rekey committed; a reading-position hiccup degrades to
             // losing the position, never to a Failed report of a done rekey.
         }
+        externalDocuments.forget(oldUri)
         return old?.displayName ?: recordFreshOpen(newUri)
     }
 
@@ -246,17 +234,7 @@ class KeepExternalAccessUseCase @Inject constructor(
                 persisted = true,
             )
         )
-        // @spec LIB-REC-007
-        pruned.forEach { prunedUri ->
-            safRepository.releasePersistedRead(prunedUri)
-            // A pruned doc's ephemeral index rows must go with its row and
-            // grant: search must not keep offering a document that can no
-            // longer open (the tap would dead-end until the TTL purge).
-            // @spec LIB-EXT-019
-            documentDao.getByUri(prunedUri)?.let { doc ->
-                if (doc.ephemeralExpiresAt != null) documentDao.delete(doc.id)
-            }
-        }
+        pruned.forEach { externalDocuments.forget(it) }
         return name
     }
 
@@ -272,6 +250,20 @@ class KeepExternalAccessUseCase @Inject constructor(
 }
 
 internal enum class KeepAccessPick { SAME_URI, SAME_DOCUMENT, DIFFERENT_DOCUMENT }
+
+/**
+ * Providers routinely hand out a different id for the same file on a re-pick (Downloads
+ * "msf:" ids, storage paths), so for a different id the contents decide. The names do only
+ * when the original can no longer be read; nothing is purged if they are wrong.
+ */
+// @spec LIB-EXT-017
+internal fun resolvePick(
+    base: KeepAccessPick, sameContents: Boolean?, originalName: String?, pickedName: String?,
+): KeepAccessPick {
+    val same = sameContents
+        ?: (originalName != null && pickedName != null && originalName.equals(pickedName, ignoreCase = true))
+    return if (base == KeepAccessPick.DIFFERENT_DOCUMENT && same) KeepAccessPick.SAME_DOCUMENT else base
+}
 
 /**
  * Pure classification of a keep-access pick against the original external URI.

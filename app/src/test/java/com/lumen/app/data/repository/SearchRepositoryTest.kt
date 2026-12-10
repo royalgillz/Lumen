@@ -24,6 +24,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.text.Normalizer
 
 /** Which pages and files a search finds, and which of them come first, against a
  *  real database. */
@@ -53,7 +54,7 @@ class SearchRepositoryTest {
         )
         pages.forEachIndexed { i, text ->
             val pageId = db.pageDao().insert(PageEntity(docId = docId, pageNumber = i))
-            db.pageTextDao().insert(PageTextEntity(pageId, text, TextNormalizer.normalize(text)))
+            db.pageTextDao().insert(PageTextEntity(pageId, text, TextNormalizer.indexText(text)))
         }
     }
 
@@ -62,6 +63,19 @@ class SearchRepositoryTest {
             .search(query, FtsQuerySanitizer.sanitize(query)!!, SearchFilters(sortOrder = sort))
 
     private fun files(output: SearchRepository.Output) = output.results.map(SearchResult::filename)
+
+    // @spec SEARCH-UI-007
+    @Test
+    fun aResultWithoutAFolder_saysWhereItIsFrom() = runBlocking {
+        add("walrus.pdf")
+        val oldRow = "content://d/tree/t/document/walrus-old"
+        db.documentDao().upsert(
+            DocumentEntity(uri = oldRow, filename = "walrus-old.pdf", status = DocumentEntity.STATUS_INDEXED, indexedAt = 1L)
+        )
+
+        val folders = search("walrus").results.associate { it.uri to it.folderName }
+        assertEquals(mapOf("content://d/walrus.pdf" to "From another app", oldRow to ""), folders)
+    }
 
     // @spec SEARCH-RANK-010
     @Test
@@ -111,10 +125,22 @@ class SearchRepositoryTest {
     fun filename_isFoundWithoutItsAccents_andWhenStoredDecomposed() = runBlocking {
         add("Re\u0301sume\u0301.pdf", "a page")
         add("M\u00fcller.pdf", "a page")
+        val korean = Normalizer.normalize("한국어 계약서.pdf", Normalizer.Form.NFD)
+        add(korean, "a page")
 
         assertEquals(1, search("resume").results.size)
         assertEquals(1, search("r\u00e9sum\u00e9").results.size)
         assertEquals(listOf("M\u00fcller.pdf"), files(search("muller")))
+        assertEquals(listOf(korean), files(search("계약서")))
+    }
+
+    // @spec SEARCH-QRY-014, SEARCH-QRY-016
+    @Test
+    fun chineseFilename_isFoundByAPartOfIt() = runBlocking {
+        add("采购合同2026.pdf", "a page")
+        add("同合.pdf", "a page")
+
+        assertEquals(listOf("采购合同2026.pdf"), files(search("合同")))
     }
 
     // @spec SEARCH-QRY-013

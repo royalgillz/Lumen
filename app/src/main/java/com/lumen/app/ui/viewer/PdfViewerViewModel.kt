@@ -18,6 +18,7 @@ import com.lumen.app.data.db.entity.ExternalOpenEntity
 import com.lumen.app.data.fs.ExternalAccessOffer
 import com.lumen.app.data.fs.ExternalAccessOffers
 import com.lumen.app.data.fs.SafRepository
+import com.lumen.app.data.ocr.NormWord
 import com.lumen.app.data.ocr.OcrWordBoxes
 import com.lumen.app.data.pdf.PdfHighlighter
 import com.lumen.app.data.repository.SearchRepository
@@ -25,8 +26,10 @@ import com.lumen.app.data.text.NormalizedMatcher
 import com.lumen.app.di.ApplicationScope
 import com.lumen.app.domain.model.DocumentTitles
 import com.lumen.app.domain.model.ExternalAccessFeature
+import com.lumen.app.domain.usecase.ExternalDocuments
 import com.lumen.app.domain.usecase.IndexExternalDocumentUseCase
 import com.lumen.app.domain.usecase.KeepExternalAccessUseCase
+import com.lumen.app.worker.IndexWorker
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -45,6 +48,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
@@ -54,10 +59,11 @@ import java.io.IOException
 import javax.inject.Inject
 
 /** Shared with the screen: the Failed state carrying exactly this message gets
- *  a "Keep access to this file" recovery action instead of a dead-end. */
+ *  a "Choose the file again" recovery action instead of a dead-end. */
 // @spec VIEW-EXT-009
 internal const val MSG_EXTERNAL_ACCESS_EXPIRED =
-    "Access to this PDF expired — reopen it from the app it came from."
+    "Lumen can't open this PDF any more. The file may have been moved or deleted, or access to it " +
+        "ended. Choose the file again, or open it from the app it came from."
 
 @HiltViewModel
 class PdfViewerViewModel @Inject constructor(
@@ -72,6 +78,7 @@ class PdfViewerViewModel @Inject constructor(
     private val bookmarkDao: BookmarkDao,
     private val indexExternalDocument: IndexExternalDocumentUseCase,
     private val keepExternalAccessUseCase: KeepExternalAccessUseCase,
+    private val externalDocuments: ExternalDocuments,
     @ApplicationScope private val appScope: CoroutineScope,
 ) : AndroidViewModel(application) {
 
@@ -105,12 +112,6 @@ class PdfViewerViewModel @Inject constructor(
     private val _displayTitle = MutableStateFlow<String?>(null)
     val displayTitle: StateFlow<String?> = _displayTitle.asStateFlow()
 
-    // The open document's library row, when it has one — gates the overflow
-    // menu's Details entry (external opens have no row, no Details).
-    // @spec LIB-REN-007
-    private val _libraryDocument = MutableStateFlow<DocumentEntity?>(null)
-    val libraryDocument: StateFlow<DocumentEntity?> = _libraryDocument.asStateFlow()
-
     private var openJob: Job? = null
     // Guards every currentRenderer swap: an open job cancelled after the native
     // open completed must hand its renderer to close() instead of publishing it,
@@ -136,6 +137,15 @@ class PdfViewerViewModel @Inject constructor(
 
     /** URI of the open document as observable state, driving the bookmarks flow. */
     private val openedUri = MutableStateFlow<String?>(null)
+
+    /** The open document's index row while it has one, a kept PDF's temporary row
+     *  included — gates the overflow menu's Details and keep entries. */
+    // @spec LIB-REN-007, VIEW-EXT-004
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val libraryDocument: StateFlow<DocumentEntity?> = openedUri
+        .flatMapLatest { uri -> if (uri == null) flowOf(null) else documentDao.observeByUri(uri) }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     /**
      * The page saved from a previous session, captured once per document open
@@ -180,9 +190,10 @@ class PdfViewerViewModel @Inject constructor(
             // The offer banner belongs to the outgoing document.
             // @spec VIEW-EXT-003
             _externalAccess.value = null
+            _redirect.value = null
             _displayTitle.value = null
-            _libraryDocument.value = null
         }
+        externalDocuments.forgetMove(uriString)
         lastOpenedUri = uriString
         lastOpenedPassword = password
         openedUri.value = uriString
@@ -220,56 +231,63 @@ class PdfViewerViewModel @Inject constructor(
                     // @spec LIB-REC-001
                     appScope.launch {
                         runCatching {
+                            val uriStr = parsedUri.toString()
+                            val locked = !password.isNullOrEmpty()
+                            // Another app can hand over a PDF Lumen already has under a
+                            // new address. Looked up before the lock: it reads whole files.
+                            // @spec VIEW-EXT-011
+                            val copy = if (ExternalAccessFeature.OFFERS_ENABLED && !locked &&
+                                documentDao.getByUri(uriStr) == null &&
+                                libraryUriForSameDocument(uriStr) == null
+                            ) {
+                                runCatching { externalDocuments.searchableCopyOf(parsedUri) }.getOrNull()
+                            } else {
+                                null
+                            }
                             externalRecordMutex.withLock {
                                 val now = System.currentTimeMillis()
-                                val uriStr = parsedUri.toString()
                                 val updated = documentDao.markOpened(uriStr, now)
                                 if (updated == 0) {
                                     // A VIEW intent can carry the tree-less document
                                     // form of a file the library stores tree-form —
                                     // exact-string markOpened misses it. Match by
                                     // provider identity (authority + document id) and
-                                    // bump the library row instead of double-recording
-                                    // the same file as an external open.
+                                    // go on there instead of double-recording the
+                                    // same file as an external open.
                                     // @spec VIEW-EXT-002
                                     val libraryUri = libraryUriForSameDocument(uriStr)
-                                    // Reconciliation requires the covering tree's
-                                    // grant to be ALIVE: library rows survive
-                                    // tree-grant loss, and releasing the doc-form
-                                    // grant on the strength of a dead tree would
-                                    // destroy the one access path that works —
+                                    // Reconciliation requires the grant of the folder
+                                    // that owns the row to be ALIVE: library rows
+                                    // survive tree-grant loss, and releasing the
+                                    // doc-form grant on the strength of a dead tree
+                                    // would destroy the one access path that works —
                                     // including a grant the user kept seconds ago.
                                     // @spec LIB-EXT-018
-                                    val treeAlive = libraryUri != null &&
-                                        runCatching { safRepository.anyLiveLibraryTreeCovers(uriStr) }
-                                            .getOrDefault(false)
-                                    if (libraryUri != null && treeAlive) {
-                                        documentDao.markOpened(libraryUri, now)
-                                        // Library access flows through the live tree
-                                        // grant; a doc-form grant taken at intent
-                                        // time is unreferenced — release it
-                                        // (exact-URI match, tree grants live under
-                                        // different URIs).
-                                        // @spec LIB-REC-007
-                                        safRepository.releasePersistedRead(uriStr)
-                                        // Reconcile the document's external era: a
-                                        // stale ephemeral doc-form row double-lists
-                                        // every search hit, and a stale external
-                                        // recents row double-lists recency while
-                                        // claiming the grant just released.
-                                        // @spec VIEW-EXT-002
-                                        documentDao.getByUri(uriStr)?.let { doc ->
-                                            if (doc.ephemeralExpiresAt != null) documentDao.delete(doc.id)
-                                        }
-                                        externalOpenDao.delete(uriStr)
-                                    } else {
+                                    val target = libraryUri?.takeIf {
+                                        safRepository.hasPersistedPermission(
+                                            Uri.parse(it.substringBefore("/document/"))
+                                        )
+                                    } ?: copy?.takeIf { documentDao.getByUri(it) != null }
+                                    if (target == null) {
                                         // No library row — or covered on paper only
                                         // (dead tree grant): the external era stays,
                                         // and the doc-form grant with it. The
                                         // library row's own recency still bumps so
                                         // the surfaces agree the doc was read.
                                         if (libraryUri != null) documentDao.markOpened(libraryUri, now)
-                                        recordExternalOpen(parsedUri, uriStr, now)
+                                        recordExternalOpen(parsedUri, uriStr, now, locked)
+                                    } else if (locked) {
+                                        // Reopening it there would ask for the
+                                        // password a second time.
+                                        documentDao.markOpened(target, now)
+                                        externalDocuments.forget(uriStr)
+                                    } else {
+                                        // The page this address opened on must not replace
+                                        // the one the copy offers to resume.
+                                        if (openedUri.value == uriStr) savePageJob?.cancel()
+                                        externalDocuments.handOver(uriStr, target)
+                                        externalDocuments.markOpened(target, now)
+                                        redirectToCopy(uriStr, target)
                                     }
                                 }
                             }
@@ -291,10 +309,7 @@ class PdfViewerViewModel @Inject constructor(
                                 )
                             }
                             // Another document may have replaced this one meanwhile.
-                            if (openedUri.value == uriStr) {
-                                _libraryDocument.value = doc
-                                _displayTitle.value = title
-                            }
+                            if (openedUri.value == uriStr) _displayTitle.value = title
                         }
                     }
                 }
@@ -324,22 +339,13 @@ class PdfViewerViewModel @Inject constructor(
                     // external doc's access loss gets an external explanation —
                     // the default permission text prescribes library-folder
                     // surgery that cannot apply to a document with no folder.
-                    // @spec LIB-EXT-002
-                    val externalRow = if (cause != null && isAccessLoss(cause)) {
-                        runCatching { externalOpenDao.getByUri(uriString) }.getOrNull()
-                    } else {
-                        null
-                    }
-                    // An orphan ephemeral doc (row pruned/self-healed away while
-                    // its index rows linger) is still an EXTERNAL access loss:
-                    // it must get the recoverable expired message, never the
-                    // library-folder surgery advice.
-                    // @spec LIB-EXT-019
-                    val orphanEphemeral = externalRow == null && cause != null &&
-                        isAccessLoss(cause) &&
-                        runCatching {
-                            documentDao.getByUri(uriString)?.ephemeralExpiresAt != null
-                        }.getOrDefault(false)
+                    // Its rows are gone after the first failure or an expiry, but
+                    // the address still tells: library documents are all tree-form.
+                    // @spec LIB-EXT-002, LIB-EXT-019, VIEW-EXT-009
+                    val externalLost = cause != null && isAccessLoss(cause) && (
+                        parsedUri.pathSegments.firstOrNull() != "tree" ||
+                            runCatching { externalOpenDao.getByUri(uriString) }.getOrNull() != null
+                        )
                     if (cause != null && isAccessLoss(cause)) {
                         appScope.launch {
                             runCatching {
@@ -372,7 +378,7 @@ class PdfViewerViewModel @Inject constructor(
                     // runs — access loss for the old document stays true even
                     // when a newer open superseded this one.
                     if (isActive) {
-                        _documentState.value = if (externalRow != null || orphanEphemeral) {
+                        _documentState.value = if (externalLost) {
                             DocumentState.Failed(MSG_EXTERNAL_ACCESS_EXPIRED)
                         } else {
                             openFailure(res.cause)
@@ -458,16 +464,43 @@ class PdfViewerViewModel @Inject constructor(
     private val _externalAccess = MutableStateFlow<ExternalAccessUi?>(null)
     val externalAccess: StateFlow<ExternalAccessUi?> = _externalAccess.asStateFlow()
 
-    /** One-shot keep-access outcomes for the screen (snackbar / nav re-point).
-     *  [newDisplayName] is the stored display name of the picked document, for
-     *  the Rekeyed/DifferentDocument nav-entry replacement. */
+    /** A keep-access outcome for the document at [docUri].
+     *  [newDisplayName] is the stored display name of the document the viewer goes
+     *  to, for the nav-entry replacement. [fromPick] is false when Lumen itself
+     *  noticed that it has the opened PDF already. */
     data class KeepAccessEvent(
+        val docUri: String,
         val result: KeepExternalAccessUseCase.Result,
         val newDisplayName: String? = null,
+        val fromPick: Boolean = true,
     )
 
+    /** Outcomes that leave the document where it is: only a message. */
     private val _keepAccessEvents = MutableSharedFlow<KeepAccessEvent>(extraBufferCapacity = 4)
     val keepAccessEvents: SharedFlow<KeepAccessEvent> = _keepAccessEvents.asSharedFlow()
+
+    /** The outcome that takes the viewer to another address. State, so that it is not lost
+     *  while the screen is being recreated; following it ends this ViewModel. */
+    // @spec VIEW-EXT-006, VIEW-EXT-012
+    private val _redirect = MutableStateFlow<KeepAccessEvent?>(null)
+    val redirect: StateFlow<KeepAccessEvent?> = _redirect.asStateFlow()
+
+    init {
+        // @spec VIEW-EXT-012
+        viewModelScope.launch {
+            externalDocuments.handedOver.collect { (from, to) -> redirectToCopy(from, to) }
+        }
+    }
+
+    private suspend fun redirectToCopy(from: String, to: String) {
+        if (openedUri.value != from) return
+        _redirect.value = KeepAccessEvent(
+            from,
+            KeepExternalAccessUseCase.Result.AlreadySearchable(to, sameDocument = true),
+            documentDao.getByUri(to)?.filename,
+            fromPick = false,
+        )
+    }
 
     /**
      * Records an external open (no library row matched) and evaluates the
@@ -476,10 +509,11 @@ class PdfViewerViewModel @Inject constructor(
      * persisted-permission list — never inferred from intent flags. A persisted
      * open feeds the rolling-TTL ephemeral indexer, except when a library
      * folder covers the document (its index rows are the folder pass's job —
-     * a second, ephemeral row would double-list the file in search).
+     * a second, ephemeral row would double-list the file in search) or a password
+     * ([locked]) opened it: Lumen doesn't store the text of protected PDFs.
      */
-    // @spec LIB-EXT-001, LIB-EXT-016, VIEW-EXT-003
-    private suspend fun recordExternalOpen(parsedUri: Uri, uriStr: String, now: Long) {
+    // @spec LIB-EXT-001, LIB-EXT-007, LIB-EXT-016, VIEW-EXT-003
+    private suspend fun recordExternalOpen(parsedUri: Uri, uriStr: String, now: Long, locked: Boolean) {
         val displayName = lastDisplayName.ifBlank { "PDF" }
         // @spec LIB-EXT-001
         val persisted = safRepository.hasPersistedRead(parsedUri)
@@ -491,23 +525,16 @@ class PdfViewerViewModel @Inject constructor(
                 persisted = persisted,
             )
         )
-        // @spec LIB-REC-007
-        pruned.forEach { prunedUri ->
-            safRepository.releasePersistedRead(prunedUri)
-            // A pruned doc's ephemeral index rows must go with its row and
-            // grant: search must not keep offering a document that can no
-            // longer open (the tap would dead-end until the TTL purge).
-            // @spec LIB-EXT-019
-            documentDao.getByUri(prunedUri)?.let { doc ->
-                if (doc.ephemeralExpiresAt != null) documentDao.delete(doc.id)
-            }
-        }
+        // @spec LIB-REC-007, LIB-EXT-019
+        pruned.forEach { externalDocuments.forget(it) }
         val covered = runCatching { safRepository.anyLiveLibraryTreeCovers(uriStr) }.getOrDefault(false)
-        // Ephemeral indexing ships disabled with the offer surface in v1.2 —
-        // without the offers, persisted grants are rare and the TTL behaviors
-        // would be an untestable release surface.
+        // A protected PDF the user kept has a row without text; it lasts 7 days too.
+        // @spec LIB-EXT-004
+        if (locked && persisted) {
+            documentDao.setEphemeralExpiry(uriStr, now + IndexWorker.EPHEMERAL_TTL_MS)
+        }
         // @spec LIB-EXT-021
-        if (ExternalAccessFeature.OFFERS_ENABLED && persisted && !covered) {
+        if (ExternalAccessFeature.OFFERS_ENABLED && persisted && !covered && !locked) {
             // Rolling TTL: an indexed ephemeral row just gets its 7-day window
             // restamped; anything else enqueues the single-document pass.
             // @spec LIB-EXT-016
@@ -527,19 +554,18 @@ class PdfViewerViewModel @Inject constructor(
             }
         }
         val dismissed = externalOpenDao.getByUri(uriStr)?.offerDismissed ?: false
-        // v1.2 ships the offer surface off; the state still flows (persisted /
-        // covered stay useful) with the offer forced to NONE.
         // @spec LIB-EXT-021
         val offer = if (!ExternalAccessFeature.OFFERS_ENABLED) {
             ExternalAccessOffer.NONE
         } else {
-            ExternalAccessOffers.decide(
+            val decided = ExternalAccessOffers.decide(
                 docUri = uriStr,
                 apiLevel = Build.VERSION.SDK_INT,
                 hasPersistedGrant = persisted,
                 coveredByLibraryTree = covered,
                 offerDismissed = dismissed,
             )
+            presentedOffer(decided, locked)
         }
         // Evaluated once per open; guarded so a superseding document swap's
         // banner never shows the outgoing document's offer.
@@ -599,29 +625,40 @@ class PdfViewerViewModel @Inject constructor(
      * process-wide external-opens gate INTERNALLY (it is also invoked from
      * the recents row in another package) — do not wrap the call in
      * [externalRecordMutex]: they are the same non-reentrant lock, and nesting
-     * would deadlock. Outcomes land in [keepAccessEvents]; a Kept outcome also
-     * flips the banner state to persisted/no-offer.
+     * would deadlock. Outcomes land in [keepAccessEvents] or [redirect]; a Kept outcome also
+     * flips the banner state to persisted/no-offer and opens a document that had
+     * failed to open.
      */
-    // @spec LIB-EXT-017, VIEW-EXT-006
-    fun onKeepAccessPicked(original: String, pickedUri: Uri) {
+    // @spec LIB-EXT-017, VIEW-EXT-006, VIEW-EXT-009
+    fun onKeepAccessPicked(original: String, pickedUri: Uri, originalName: String) {
         appScope.launch {
-            val result = keepExternalAccessUseCase(original, pickedUri)
+            val result = keepExternalAccessUseCase(original, pickedUri, originalName)
             val newUri = when (result) {
                 is KeepExternalAccessUseCase.Result.Rekeyed -> result.newUri
                 is KeepExternalAccessUseCase.Result.DifferentDocument -> result.newUri
+                is KeepExternalAccessUseCase.Result.AlreadySearchable -> result.uri
                 else -> null
             }
             val newName = newUri?.let {
-                runCatching { externalOpenDao.getByUri(it)?.displayName }.getOrNull()
+                runCatching {
+                    externalOpenDao.getByUri(it)?.displayName ?: documentDao.getByUri(it)?.filename
+                }.getOrNull()
             }
             val ui = _externalAccess.value
             if (result is KeepExternalAccessUseCase.Result.Kept && ui != null && ui.docUri == original) {
                 _externalAccess.value = ui.copy(persisted = true, offer = ExternalAccessOffer.NONE)
             }
+            if (result is KeepExternalAccessUseCase.Result.Kept && lastOpenedUri == original &&
+                _documentState.value is DocumentState.Failed
+            ) {
+                viewModelScope.launch { retry() }
+            }
             // A document swap while the picker was up orphans the outcome —
-            // never re-point the viewer at a URI the user has moved past.
-            if (lastOpenedUri == original) {
-                _keepAccessEvents.tryEmit(KeepAccessEvent(result, newName))
+            // never re-point the viewer at a URI the user has moved past. Null: Android
+            // ended Lumen under the picker, and the screen has not reopened it yet.
+            if (lastOpenedUri == null || lastOpenedUri == original) {
+                val event = KeepAccessEvent(original, result, newName)
+                if (newUri == null) _keepAccessEvents.tryEmit(event) else _redirect.value = event
             }
         }
     }
@@ -721,13 +758,9 @@ class PdfViewerViewModel @Inject constructor(
         searchJob?.cancel()
         countJob?.cancel()
         navJob?.cancel()
-        if (trimmed.length < 2) {
-            resetSearch()
-            return
-        }
         val parsedUri = runCatching { Uri.parse(docUri) }.getOrNull() ?: run { resetSearch(); return }
-        // Same gate as content search: no token with ≥ 2 normalized chars → no
-        // search (sanitize returns null for those and for zero-token queries).
+        // Same gate as content search: sanitize returns null for a query not worth
+        // searching.
         // @spec VIEW-MATCH-005
         val sanitized = FtsQuerySanitizer.sanitize(trimmed) ?: run { resetSearch(); return }
         searchDocUri = docUri
@@ -842,7 +875,7 @@ class PdfViewerViewModel @Inject constructor(
     fun ensurePageHighlights(page: Int) {
         if (page < 0 || page !in _matchPages.value) return
         if (_pageHighlights.value.containsKey(page)) return
-        if (searchKeyword.length < 2) return
+        if (searchKeyword.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) { rectsFor(page) }
     }
 
@@ -871,7 +904,7 @@ class PdfViewerViewModel @Inject constructor(
         _pageHighlights.value[page]?.let { return it }
         val uri = searchUri ?: return PdfHighlighter.PageHighlights(page, emptyList(), 0f, 0f)
         val keyword = searchKeyword
-        if (keyword.length < 2) return PdfHighlighter.PageHighlights(page, emptyList(), 0f, 0f)
+        if (keyword.isEmpty()) return PdfHighlighter.PageHighlights(page, emptyList(), 0f, 0f)
         val generation = searchGeneration
         val computed = computePageHighlights(uri, page, keyword, searchPassword)
         return cacheMutex.withLock {
@@ -928,11 +961,7 @@ class PdfViewerViewModel @Inject constructor(
     // @spec VIEW-MATCH-002
     private suspend fun ocrHighlightsForPage(page: Int, keyword: String): PdfHighlighter.PageHighlights? {
         val renderer = currentRenderer ?: return null
-        // Token-based like the text-layer path: OCR boxes are per word, so a
-        // multi-word query can never match a single box — match each token instead,
-        // through the same NormalizedMatcher ("f1" must find a box reading "F-1").
-        val needles = NormalizedMatcher.tokensOf(keyword)
-        if (needles.isEmpty()) return null
+        if (NormalizedMatcher.phrasesOf(keyword).isEmpty()) return null
         val rows = try {
             pageDao.ocrWordBoxes(searchDocUri, listOf(page))
         } catch (e: CancellationException) {
@@ -945,9 +974,8 @@ class PdfViewerViewModel @Inject constructor(
         val w = size.width
         val h = size.height
         if (w <= 0f || h <= 0f) return PdfHighlighter.PageHighlights(page, emptyList(), 0f, 0f)
-        val occurrences = OcrWordBoxes.decode(row.wordBoxesJson)
-            .filter { box -> needles.any { NormalizedMatcher.findMatches(box.text, it).isNotEmpty() } }
-            .map { listOf(RectF(it.left * w, it.top * h, it.right * w, it.bottom * h)) }
+        val occurrences = ocrOccurrences(OcrWordBoxes.decode(row.wordBoxesJson), keyword)
+            .map { boxes -> boxes.map { RectF(it.left * w, it.top * h, it.right * w, it.bottom * h) } }
         return PdfHighlighter.PageHighlights(page, occurrences, w, h)
     }
 
@@ -1095,27 +1123,39 @@ class PdfViewerViewModel @Inject constructor(
     private val _bookmarkEvents = MutableSharedFlow<BookmarkEvent>(extraBufferCapacity = 4)
     val bookmarkEvents: SharedFlow<BookmarkEvent> = _bookmarkEvents.asSharedFlow()
 
+    // @spec LIB-EXT-025
     @OptIn(ExperimentalCoroutinesApi::class)
     val bookmarks: StateFlow<List<BookmarkEntity>> = openedUri
+        .combine(externalDocuments.movedTo) { uri, movedTo -> movedTo[uri] ?: uri }
+        .distinctUntilChanged()
         .flatMapLatest { uri ->
             if (uri == null) flowOf(emptyList()) else bookmarkDao.observeForDocument(uri)
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    /** Toggle a bookmark on [page]: adds when absent, removes when present. */
+    /** Runs [write] with the address that the user data of [uri] belongs to now, under the
+     *  lock that is held while it moves. */
+    // @spec LIB-EXT-025
+    private suspend fun writeUserData(uri: String, write: suspend (String) -> Unit) =
+        externalRecordMutex.withLock { write(externalDocuments.movedTo.value[uri] ?: uri) }
+
+    /** Toggle a bookmark on [page]: adds when absent, removes when present. On the
+     *  application scope, because a redirect may be about to close this viewer. */
     fun toggleBookmark(page: Int) {
-        val uri = lastOpenedUri ?: return
+        val openUri = lastOpenedUri ?: return
         if (page < 0) return
-        viewModelScope.launch(Dispatchers.IO) {
-            val existing = bookmarkDao.getByPage(uri, page)
-            if (existing != null) {
-                bookmarkDao.deleteById(existing.id)
-                _bookmarkEvents.tryEmit(BookmarkEvent.Removed(page))
-            } else {
-                val id = bookmarkDao.insert(
-                    BookmarkEntity(docUri = uri, pageNumber = page, createdAt = System.currentTimeMillis())
-                )
-                _bookmarkEvents.tryEmit(BookmarkEvent.Added(id, page))
+        appScope.launch {
+            writeUserData(openUri) { uri ->
+                val existing = bookmarkDao.getByPage(uri, page)
+                if (existing != null) {
+                    bookmarkDao.deleteById(existing.id)
+                    _bookmarkEvents.tryEmit(BookmarkEvent.Removed(page))
+                } else {
+                    val id = bookmarkDao.insert(
+                        BookmarkEntity(docUri = uri, pageNumber = page, createdAt = System.currentTimeMillis())
+                    )
+                    _bookmarkEvents.tryEmit(BookmarkEvent.Added(id, page))
+                }
             }
         }
     }
@@ -1144,10 +1184,16 @@ class PdfViewerViewModel @Inject constructor(
         savePageJob?.cancel()
         savePageJob = appScope.launch {
             delay(400)
-            safRepository.saveLastPage(uri, page)
+            writeUserData(uri) { safRepository.saveLastPage(it, page) }
         }
     }
 }
+
+/** What the viewer shows of a decided offer: only keeping the single file, and nothing for a
+ *  PDF opened with a password, which Lumen would not index. */
+// @spec LIB-EXT-007, LIB-EXT-021
+internal fun presentedOffer(decided: ExternalAccessOffer, locked: Boolean): ExternalAccessOffer =
+    if (locked || decided == ExternalAccessOffer.NONE) ExternalAccessOffer.NONE else ExternalAccessOffer.KEEP_FILE
 
 /** [words] joined in reading order as the highlighter sees them: a newline between
  *  lines lets the matcher join a word hyphenated across them. */
@@ -1157,6 +1203,21 @@ internal fun pageTextOf(words: List<MuPdfPageRenderer.WordBox>): String = buildS
         if (i > 0) append(if (w.line == words[i - 1].line) ' ' else '\n')
         append(w.text)
     }
+}
+
+/** The [boxes] each occurrence of [keyword] on a scanned page covers. They hold about one
+ *  word each, so the matcher reads them joined: a phrase can span several. */
+// @spec VIEW-MATCH-002
+internal fun ocrOccurrences(boxes: List<NormWord>, keyword: String): List<List<NormWord>> {
+    // A space, because a line break would join a box ending in a hyphen with the next.
+    val text = boxes.joinToString("") { it.text + " " }
+    val boxAt = boxes.flatMapIndexed { i, box -> List(box.text.length + 1) { i } }
+    var lastBox = -1
+    return NormalizedMatcher.findMatches(text, keyword)
+        .sortedWith(compareBy({ it.first }, { -it.last }))
+        // Several matches in one box, or inside a longer match, are one place to go to.
+        .filter { span -> (boxAt[span.last] > lastBox).also { if (it) lastBox = boxAt[span.last] } }
+        .map { span -> boxes.subList(boxAt[span.first], boxAt[span.last] + 1) }
 }
 
 /** What the reader is told when a PDF does not open. The library's own error text

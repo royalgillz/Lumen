@@ -239,7 +239,7 @@ class DocumentIndexer internal constructor(
     // @spec SEARCH-NORM-003
     private suspend fun insertText(pageId: Long, text: String) {
         if (text.isNotBlank()) {
-            pageTextDao.insert(PageTextEntity(pageId, text, TextNormalizer.normalize(text)))
+            pageTextDao.insert(PageTextEntity(pageId, text, TextNormalizer.indexText(text)))
         }
     }
 
