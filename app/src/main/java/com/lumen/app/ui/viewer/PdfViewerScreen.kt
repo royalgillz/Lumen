@@ -126,6 +126,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.lumen.app.data.db.FtsQuerySanitizer
 import com.lumen.app.data.db.entity.BookmarkEntity
 import com.lumen.app.data.fs.ExternalAccessOffer
@@ -534,6 +536,10 @@ fun PdfViewerScreen(
         viewModel.openDocument(uri, activePdfPassword, displayName = filename)
     }
 
+    // The file can be edited in another app while Lumen is in the background.
+    // @spec VIEW-SESS-003
+    LifecycleEventEffect(Lifecycle.Event.ON_START) { viewModel.reloadIfReplaced() }
+
     // ── React to VM state transitions ─────────────────────────────────────────
     LaunchedEffect(documentState) {
         when (documentState) {
@@ -643,9 +649,15 @@ fun PdfViewerScreen(
     // Debounced occurrence enumeration. The first run (the keyword the viewer was
     // opened with) carries the tapped page + occurrence so it opens on the exact
     // match; later runs (typing in the search bar) start at the first match.
-    LaunchedEffect(uri, effectiveQuery, activePdfPassword, isLoaded) {
-        if (!isLoaded) return@LaunchedEffect
+    val renderer = (documentState as? PdfViewerViewModel.DocumentState.Loaded)?.takeIf { it.uri == uri }?.renderer
+    var searchedRenderer by remember(uri) { mutableStateOf<MuPdfPageRenderer?>(null) }
+    LaunchedEffect(uri, effectiveQuery, activePdfPassword, renderer) {
+        if (renderer == null) return@LaunchedEffect
         delay(180)
+        // The same document again, because its file was replaced.
+        // @spec VIEW-SESS-003
+        val reloaded = searchedRenderer != null && searchedRenderer !== renderer
+        searchedRenderer = renderer
         // Any query other than the restored one is user-driven — its jumps must
         // never be swallowed, even if the restored search itself found nothing.
         // @spec VIEW-SESS-001
@@ -657,6 +669,11 @@ fun PdfViewerScreen(
         if (!initialSearchDone && keyword.isNotBlank() && effectiveQuery == keyword.trim()) {
             initialSearchDone = true
             viewModel.runInDocumentSearch(uri, effectiveQuery, activePdfPassword, pageNumber, occurrence)
+        } else if (reloaded) {
+            panToMatch = false
+            viewModel.runInDocumentSearch(
+                uri, effectiveQuery, activePdfPassword, preferredPage = displayPage.intValue, land = false,
+            )
         } else {
             viewModel.runInDocumentSearch(uri, effectiveQuery, activePdfPassword)
         }

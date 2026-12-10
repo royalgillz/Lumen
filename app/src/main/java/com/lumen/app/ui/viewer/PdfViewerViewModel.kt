@@ -29,6 +29,7 @@ import com.lumen.app.domain.model.ExternalAccessFeature
 import com.lumen.app.domain.usecase.ExternalDocuments
 import com.lumen.app.domain.usecase.IndexExternalDocumentUseCase
 import com.lumen.app.domain.usecase.KeepExternalAccessUseCase
+import com.lumen.app.ui.common.ThumbnailCache
 import com.lumen.app.worker.IndexWorker
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
@@ -41,6 +42,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -170,9 +172,10 @@ class PdfViewerViewModel @Inject constructor(
             _documentState.value = DocumentState.Failed("Unable to open this PDF — the link is invalid.")
             return
         }
-        // Same URI + same password + already-loaded → no-op
+        // Same URI + same password + already-loaded → keep it, unless the file changed
         if (uriString == lastOpenedUri && password == lastOpenedPassword &&
             _documentState.value is DocumentState.Loaded) {
+            reloadIfReplaced()
             return
         }
         // Different document reusing this ViewModel (launchSingleTop replaces the
@@ -256,6 +259,12 @@ class PdfViewerViewModel @Inject constructor(
                                     // same file as an external open.
                                     // @spec VIEW-EXT-002
                                     val libraryUri = libraryUriForSameDocument(uriStr)
+                                    // Permission that survives a restart is worth more than a
+                                    // lent one: the copy then comes here instead.
+                                    // @spec VIEW-EXT-011
+                                    val lentCopy = copy != null && safRepository.hasPersistedRead(parsedUri) &&
+                                        documentDao.getByUri(copy)?.ephemeralExpiresAt != null &&
+                                        !safRepository.hasPersistedRead(Uri.parse(copy))
                                     // Reconciliation requires the grant of the folder
                                     // that owns the row to be ALIVE: library rows
                                     // survive tree-grant loss, and releasing the
@@ -267,7 +276,7 @@ class PdfViewerViewModel @Inject constructor(
                                         safRepository.hasPersistedPermission(
                                             Uri.parse(it.substringBefore("/document/"))
                                         )
-                                    } ?: copy?.takeIf { documentDao.getByUri(it) != null }
+                                    } ?: copy?.takeIf { !lentCopy && documentDao.getByUri(it) != null }
                                     if (target == null) {
                                         // No library row — or covered on paper only
                                         // (dead tree grant): the external era stays,
@@ -276,6 +285,7 @@ class PdfViewerViewModel @Inject constructor(
                                         // the surfaces agree the doc was read.
                                         if (libraryUri != null) documentDao.markOpened(libraryUri, now)
                                         recordExternalOpen(parsedUri, uriStr, now, locked)
+                                        if (copy != null && lentCopy) externalDocuments.handOver(copy, uriStr)
                                     } else if (locked) {
                                         // Reopening it there would ask for the
                                         // password a second time.
@@ -389,6 +399,27 @@ class PdfViewerViewModel @Inject constructor(
         }
     }
 
+    /** Shows the file as it is now when another app has replaced or edited it. */
+    // @spec VIEW-SESS-003
+    fun reloadIfReplaced() {
+        val uri = lastOpenedUri ?: return
+        val shown = (_documentState.value as? DocumentState.Loaded)?.renderer ?: return
+        openJob?.cancel()
+        openJob = viewModelScope.launch(Dispatchers.IO) {
+            if (!shown.isOutdated(getApplication(), Uri.parse(uri))) return@launch
+            // What is on screen is better than an error: it is checked again next time.
+            val now = MuPdfPageRenderer.open(getApplication(), Uri.parse(uri), lastOpenedPassword)
+            if (now is MuPdfPageRenderer.OpenResult.Error) return@launch
+            (now as? MuPdfPageRenderer.OpenResult.Ok)?.renderer?.close()
+            ThumbnailCache.forget(uri)
+            withContext(Dispatchers.Main) {
+                resetSearch()
+                _documentState.value = DocumentState.Loading
+                retry()
+            }
+        }
+    }
+
     fun retry() {
         val uri = lastOpenedUri ?: return
         openDocument(uri, lastOpenedPassword)
@@ -454,7 +485,7 @@ class PdfViewerViewModel @Inject constructor(
     data class ExternalAccessUi(
         val docUri: String,
         val displayName: String,
-        /** Lumen holds a persistable read grant for this exact URI (record-time check). */
+        /** Lumen's read access to this exact URI outlives the screen (record-time check). */
         val persisted: Boolean,
         /** A library folder covers the document — the folder pass owns it. */
         val coveredByLibrary: Boolean,
@@ -505,8 +536,8 @@ class PdfViewerViewModel @Inject constructor(
     /**
      * Records an external open (no library row matched) and evaluates the
      * make-permanent offer, all inside the caller's [externalRecordMutex] hold.
-     * The row's `persisted` flag is a record-time check of the resolver's
-     * persisted-permission list — never inferred from intent flags. A persisted
+     * The row's `persisted` flag says whether Lumen's access outlives this screen,
+     * checked at record time — never inferred from intent flags. A persisted
      * open feeds the rolling-TTL ephemeral indexer, except when a library
      * folder covers the document (its index rows are the folder pass's job —
      * a second, ephemeral row would double-list the file in search) or a password
@@ -516,7 +547,14 @@ class PdfViewerViewModel @Inject constructor(
     private suspend fun recordExternalOpen(parsedUri: Uri, uriStr: String, now: Long, locked: Boolean) {
         val displayName = lastDisplayName.ifBlank { "PDF" }
         // @spec LIB-EXT-001
-        val persisted = safRepository.hasPersistedRead(parsedUri)
+        // A folder of the library reads the file by itself.
+        val covered = runCatching { safRepository.anyLiveLibraryTreeCovers(uriStr) }.getOrDefault(false)
+        // @spec LIB-EXT-026
+        val persisted = if (covered || !ExternalAccessFeature.OFFERS_ENABLED) {
+            safRepository.hasPersistedRead(parsedUri)
+        } else {
+            safRepository.keepRead(parsedUri, IndexWorker.EPHEMERAL_TTL_MS)
+        }
         val pruned = externalOpenDao.recordOpen(
             ExternalOpenEntity(
                 docUri = uriStr,
@@ -527,7 +565,6 @@ class PdfViewerViewModel @Inject constructor(
         )
         // @spec LIB-REC-007, LIB-EXT-019
         pruned.forEach { externalDocuments.forget(it) }
-        val covered = runCatching { safRepository.anyLiveLibraryTreeCovers(uriStr) }.getOrDefault(false)
         // A protected PDF the user kept has a row without text; it lasts 7 days too.
         // @spec LIB-EXT-004
         if (locked && persisted) {
@@ -539,7 +576,10 @@ class PdfViewerViewModel @Inject constructor(
             // restamped; anything else enqueues the single-document pass.
             // @spec LIB-EXT-016
             runCatching {
-                indexExternalDocument(uriStr, grantPersists = true, displayName = displayName)
+                indexExternalDocument(
+                    uriStr, grantPersists = true, displayName = displayName,
+                    fileChanged = externalDocuments.fileChanged(uriStr),
+                )
             }
         }
         if (covered) {
@@ -724,6 +764,9 @@ class PdfViewerViewModel @Inject constructor(
     private var searchUri: Uri? = null
     private var searchKeyword: String = ""
     private var searchPassword: String? = null
+    /** False while a search only repaints a reloaded document: the reader stays put. */
+    // @spec VIEW-SESS-003
+    @Volatile private var landOnMatch = true
     // Bumped whenever the search context changes; a highlight compute started
     // under an older generation must never write into the new search's cache.
     @Volatile private var searchGeneration = 0
@@ -748,6 +791,7 @@ class PdfViewerViewModel @Inject constructor(
         password: String? = null,
         preferredPage: Int? = null,
         preferredOccurrence: Int = 0,
+        land: Boolean = true,
     ) {
         val trimmed = keyword.trim()
         // Same live search (e.g. the screen recomposing after rotation): keep the
@@ -767,6 +811,7 @@ class PdfViewerViewModel @Inject constructor(
         searchUri = parsedUri
         searchKeyword = trimmed
         searchPassword = password
+        landOnMatch = land
         val generation = ++searchGeneration
         _runningSearch.value = generation
         searchJob = viewModelScope.launch(Dispatchers.IO) {
@@ -801,7 +846,7 @@ class PdfViewerViewModel @Inject constructor(
                 val p = pages[(startIdx + off) % pages.size]
                 val n = rectsFor(p).occurrences.size
                 if (n > 0) {
-                    _scrollToPage.tryEmit(p)
+                    if (land) _scrollToPage.tryEmit(p)
                     _activePage.value = p
                     _activeRectIndexOnPage.value =
                         if (p == startPage) preferredOccurrence.coerceIn(0, n - 1) else 0
@@ -812,7 +857,7 @@ class PdfViewerViewModel @Inject constructor(
             if (!landed) {
                 // Pages matched but none yielded rects (e.g. all heavy text pages that
                 // OOM-skipped). Still position on the start page so search "works".
-                _scrollToPage.tryEmit(startPage)
+                if (land) _scrollToPage.tryEmit(startPage)
                 _activePage.value = startPage
                 _activeRectIndexOnPage.value = -1
             }
@@ -857,7 +902,7 @@ class PdfViewerViewModel @Inject constructor(
             if (found.size == 1) {
                 // Land immediately on the first hit while the scan continues.
                 val n = rectsFor(p).occurrences.size
-                _scrollToPage.tryEmit(p)
+                if (landOnMatch) _scrollToPage.tryEmit(p)
                 _activePage.value = p
                 _activeRectIndexOnPage.value = if (n > 0) 0 else -1
                 recompute()

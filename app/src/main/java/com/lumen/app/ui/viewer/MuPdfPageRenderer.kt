@@ -17,6 +17,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -40,6 +41,28 @@ class MuPdfPageRenderer private constructor(
     private val doc: Document,
     val pageCount: Int,
 ) : AutoCloseable {
+
+    /** Whether the file at [uri] is no longer the one opened here; returns once nobody is
+     *  writing to it. False when it cannot be read now. */
+    // @spec VIEW-SESS-003
+    suspend fun isOutdated(context: Context, uri: Uri): Boolean = withContext(Dispatchers.IO) {
+        var latest = runCatching { PfdSeekableStream.open(context, uri) }.getOrNull() ?: return@withContext false
+        try {
+            if (!stream.differsFrom(latest)) return@withContext false
+            while (true) {
+                delay(500)
+                val next = runCatching { PfdSeekableStream.open(context, uri) }.getOrNull()
+                    ?: return@withContext false
+                val settled = !latest.differsFrom(next)
+                latest.close()
+                latest = next
+                if (settled) return@withContext true
+            }
+            @Suppress("UNREACHABLE_CODE") false
+        } finally {
+            latest.close()
+        }
+    }
 
     private val mutex = Mutex()
     private val pageBoundsCache: Array<SizeF?> = arrayOfNulls(pageCount)

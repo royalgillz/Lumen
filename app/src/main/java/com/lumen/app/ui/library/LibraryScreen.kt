@@ -69,6 +69,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
@@ -106,6 +109,7 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import com.lumen.app.data.db.dao.FolderStatsRow
 import com.lumen.app.data.db.entity.BookmarkEntity
 import com.lumen.app.data.db.entity.DocumentEntity
+import com.lumen.app.data.db.entity.ExternalOpenEntity
 import com.lumen.app.domain.model.DocumentTitles
 import com.lumen.app.domain.model.LibraryCounts
 import com.lumen.app.domain.model.indexWarningLine
@@ -115,11 +119,14 @@ import com.lumen.app.ui.common.folderDisplayName
 import com.lumen.app.ui.common.lastPageFor
 import com.lumen.app.ui.common.quantity
 import com.lumen.app.ui.common.readingProgressLabel
+import com.lumen.app.ui.search.ExternalRecentRow
 import com.lumen.app.data.fs.renameTargetFilename
 import com.lumen.app.domain.usecase.RenameDocumentFileUseCase
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import java.text.DateFormat
 import java.text.DecimalFormat
+import java.util.Date
 import java.util.concurrent.TimeUnit
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -150,6 +157,8 @@ fun LibraryScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     var gridMode by rememberSaveable { mutableStateOf(true) }
     var bookmarkedOnly by rememberSaveable { mutableStateOf(false) }
+    val otherAppPdfs by viewModel.otherAppPdfs.collectAsState()
+    var otherAppsChosen by rememberSaveable { mutableStateOf<Boolean?>(null) }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -225,11 +234,24 @@ fun LibraryScreen(
             if (!isContentLoaded) {
                 // First load still in flight — render nothing rather than flashing
                 // the "No folders added yet" state at a populated library.
-            } else if (folders.isEmpty() && documents.isEmpty()) {
+            } else if (folders.isEmpty() && documents.isEmpty() && otherAppPdfs.isEmpty()) {
                 LibraryEmptyState(onPick = { folderPickerLauncher.launch(it) })
             } else {
+                val noFolders = folders.isEmpty() && documents.isEmpty()
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    if (documents.isEmpty()) {
+                    val showsOtherApps = otherAppsItems(
+                        pdfs = otherAppPdfs,
+                        selected = otherAppsChosen ?: noFolders,
+                        customTitles = customTitles,
+                        onSelect = { otherAppsChosen = it },
+                        onOpen = { onOpenDocument(it.docUri, it.displayName, lastPageFor(lastPages, it.docUri) ?: 0) },
+                        onRemove = { viewModel.removeExternal(it.docUri) },
+                    )
+                    if (showsOtherApps) {
+                        // Nothing of the library folders.
+                    } else if (noFolders) {
+                        item { LibraryEmptyState(onPick = { folderPickerLauncher.launch(it) }) }
+                    } else if (documents.isEmpty()) {
                         item { NothingIndexedState(isIndexing = isIndexing, onIndexNow = { viewModel.indexNow() }) }
                     } else {
                         // Part of the list: with many failed files it is taller than the screen.
@@ -789,8 +811,11 @@ private fun DocumentDetailSheet(
         HorizontalDivider()
         Spacer(Modifier.height(16.dp))
 
-        DetailRow("Pages", doc.pageCount.toString())
-        DetailRow("OCR pages", "$ocrPageCount of ${doc.pageCount}")
+        // Not known until the document has been read.
+        if (doc.pageCount > 0) {
+            DetailRow("Pages", doc.pageCount.toString())
+            DetailRow("OCR pages", "$ocrPageCount of ${doc.pageCount}")
+        }
         DetailRow("File size", formatBytes(doc.sizeBytes))
         // Embedded PDF metadata, labeled as such — an ugly-but-real value
         // ("Microsoft Office User") is honest information here.
@@ -1440,6 +1465,55 @@ internal fun LibraryDocumentSheetHost(
 internal fun savedPageOf(doc: DocumentEntity, lastPages: Map<String, Int>): Int {
     val saved = (lastPageFor(lastPages, doc.uri) ?: 0).coerceAtLeast(0)
     return if (doc.pageCount > 0) saved.coerceAtMost(doc.pageCount - 1) else saved
+}
+
+/**
+ * The PDFs from other apps: a switch above the library, shown once there is one, and
+ * their list while it is [selected]. Returns whether that list takes the library's place.
+ */
+// @spec LIB-OTH-001, LIB-OTH-002, LIB-OTH-003
+internal fun LazyListScope.otherAppsItems(
+    pdfs: List<ExternalOpenEntity>,
+    selected: Boolean,
+    customTitles: Map<String, String>,
+    onSelect: (Boolean) -> Unit,
+    onOpen: (ExternalOpenEntity) -> Unit,
+    onRemove: (ExternalOpenEntity) -> Unit,
+): Boolean {
+    if (pdfs.isEmpty()) return false
+    item(key = "other-apps-switch") {
+        SingleChoiceSegmentedButtonRow(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+        ) {
+            listOf("Your folders", "Other apps (${pdfs.size})").forEachIndexed { index, label ->
+                SegmentedButton(
+                    selected = selected == (index == 1),
+                    onClick = { onSelect(index == 1) },
+                    shape = SegmentedButtonDefaults.itemShape(index = index, count = 2),
+                ) { Text(label) }
+            }
+        }
+    }
+    if (!selected) return false
+    item(key = "other-apps-note") {
+        Text(
+            "PDFs you opened from other apps. Each one stays for 7 days after you last open it. " +
+                "A phone restart or an app update can remove it sooner.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+        )
+    }
+    items(pdfs, key = { "other-app:${it.docUri}" }) { pdf ->
+        ExternalRecentRow(
+            docUri = pdf.docUri,
+            displayName = customTitles[pdf.docUri] ?: pdf.displayName,
+            caption = "Opened " + DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(pdf.lastOpenedAt)),
+            onClick = { onOpen(pdf) },
+            onRemove = { onRemove(pdf) },
+        )
+    }
+    return true
 }
 
 /** The documents list: header with count + sort/bookmark/grid controls, then

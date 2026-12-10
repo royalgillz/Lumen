@@ -20,5 +20,7 @@ class LumenApplication : Application(), Configuration.Provider {
     override val workManagerConfiguration: Configuration
         get() = Configuration.Builder()
             .setWorkerFactory(workerFactory)
+            // The default, spelled out: HeldReadJob uses the negative ids.
+            .setJobSchedulerJobIdRange(0, Int.MAX_VALUE)
             .build()
 }

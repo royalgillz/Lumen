@@ -1,10 +1,13 @@
 package com.lumen.app.domain.usecase
 
 import android.app.Application
+import android.app.job.JobScheduler
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
@@ -17,6 +20,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.work.ExistingWorkPolicy
 import com.lumen.app.WorkManagerRule
 import com.lumen.app.data.db.LumenDatabase
+import com.lumen.app.data.db.dao.ExternalOpenDao
 import com.lumen.app.data.db.entity.BookmarkEntity
 import com.lumen.app.data.db.entity.DocumentEntity
 import com.lumen.app.data.db.entity.DocumentTitleEntity
@@ -64,7 +68,14 @@ class ExternalDocumentsTest {
     val work = WorkManagerRule()
 
     private val context = ApplicationProvider.getApplicationContext<Context>()
-    private val saf = SafRepository(context, InMemoryPreferences())
+    // Robolectric's Android grants every address; here only [grant] does.
+    private val saf = SafRepository(
+        object : ContextWrapper(context) {
+            override fun checkUriPermission(uri: Uri?, pid: Int, uid: Int, modeFlags: Int) =
+                PackageManager.PERMISSION_DENIED
+        },
+        InMemoryPreferences(),
+    )
     private lateinit var db: LumenDatabase
     private lateinit var external: ExternalDocuments
     private lateinit var keep: KeepExternalAccessUseCase
@@ -205,6 +216,76 @@ class ExternalDocumentsTest {
         // Lumen can stay in memory for longer than that.
         external.forgetExpired(now + 2 * IndexWorker.EPHEMERAL_TTL_MS)
         assertFalse(hasGrant(opening))
+    }
+
+    // @spec LIB-EXT-026, LIB-REC-007
+    @Test
+    fun keepRead_holdsALentPermission_untilThePdfIsForgotten() = runBlocking {
+        val uri = Uri.parse(mail)
+        repeat(2) { assertTrue(saf.keepRead(uri, 1_000)) }
+        opened(mail, at = 1)
+        grant(inLibrary)
+        assertTrue(saf.keepRead(Uri.parse(inLibrary), 1_000))
+
+        assertEquals("once, and only where nothing lasting is held", listOf(mail), saf.keptReadUris())
+        val job = context.getSystemService(JobScheduler::class.java).allPendingJobs.single()
+        assertEquals(1_000L, job.minLatencyMillis)
+        assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION, job.clipGrantFlags)
+        assertTrue("WorkManager numbers its jobs from 0", job.id < 0)
+
+        external.remove(mail)
+        assertEquals(emptyList<String>(), saf.keptReadUris())
+    }
+
+    // @spec LIB-EXT-026
+    @Test
+    fun keepRead_leavesRoomForOtherJobs() {
+        repeat(50) { assertTrue(saf.keepRead(Uri.parse(doc("n$it")), 1_000)) }
+        assertFalse(saf.keepRead(Uri.parse(mail), 1_000))
+        assertTrue("one it has already", saf.keepRead(Uri.parse(doc("n0")), 1_000))
+    }
+
+    // @spec LIB-EXT-027
+    @Test
+    fun dropUnreachable_forgetsLostPermissions_andHidesMissingFiles() = runBlocking {
+        val (ended, missing, fine) = listOf("ended", "missing", "fine").map(::doc)
+        Files.contents["fine"] = "x"
+        for (uri in listOf(ended, missing, fine)) {
+            row(uri, expiresAt = Long.MAX_VALUE)
+            opened(uri, at = 1)
+            bookmark(uri, 3)
+        }
+        listOf(missing, fine).forEach(::grant)
+        suspend fun listed() = db.externalOpenDao().observeRecent(ExternalOpenDao.ALL).first().map { it.docUri }
+
+        external.dropUnreachable()
+
+        assertEquals(listOf(fine), listed())
+        assertEquals("nor in search", listOf(fine), db.documentDao().ephemeralDocuments().map { it.uri })
+        assertNull(db.externalOpenDao().getByUri(ended))
+        assertTrue(hasGrant(missing))
+        assertEquals("bookmarks stay", setOf(3), notes(ended).keys)
+
+        Files.contents["missing"] = "back again"
+        external.dropUnreachable()
+        assertEquals(setOf(missing, fine), listed().toSet())
+        val again = work.workManager.getWorkInfosForUniqueWork("index_external_$missing").get()
+        assertEquals("its text is read again", 1, again.size)
+    }
+
+    // @spec LIB-EXT-016
+    @Test
+    fun fileChanged_whenTheAddressHoldsAnotherPdf() = runBlocking {
+        Files.contents["mail"] = "january"
+        row(mail, expiresAt = Long.MAX_VALUE, size = 7)
+        assertFalse(external.fileChanged(mail))
+
+        Files.contents["mail"] = "february"
+        assertTrue(external.fileChanged(mail))
+
+        Files.contents.clear()
+        assertFalse("cannot be read: keep the text", external.fileChanged(mail))
+        assertFalse(external.fileChanged(doc("never indexed")))
     }
 
     // @spec LIB-EXT-003, LIB-EXT-022

@@ -82,6 +82,16 @@ class ExternalIndexActionTest {
 
     // @spec LIB-EXT-016
     @Test
+    fun changedFile_isReadAgain_unlessItsFolderDoesThat() {
+        fun action(status: String, expiresAt: Long?) =
+            externalIndexAction(doc(status, ephemeralExpiresAt = expiresAt, attempts = 3), fileChanged = true)
+        assertEquals(ExternalIndexAction.ENQUEUE, action(DocumentEntity.STATUS_INDEXED, 123L))
+        assertEquals(ExternalIndexAction.ENQUEUE, action(DocumentEntity.STATUS_ERROR, 123L))
+        assertEquals(ExternalIndexAction.SKIP_LIBRARY_DOC, action(DocumentEntity.STATUS_INDEXED, null))
+    }
+
+    // @spec LIB-EXT-016
+    @Test
     fun permanentLibraryRow_isNeverTouched() {
         // A library document opened externally must not be TTL-stamped (that
         // would put it in the purge's reach) nor re-indexed outside its folder

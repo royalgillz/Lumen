@@ -27,7 +27,7 @@ No other permissions are requested or used.
 
 - **Search index (SQLite):** stored in the app's private storage. Contains extracted text lines from your PDFs. Deleted automatically when you uninstall the app.
 - **Folder paths:** the SAF URIs of folders you add to Lumen, stored in app preferences.
-- **PDFs from other apps:** if the sending app gives lasting access, or you choose "Keep this PDF searchable", Lumen stores that PDF's text in the search index and permission to read that one file. Both are removed the first time Lumen runs after 7 days without opening it, or when you remove it. The file is never copied. For the last 8 PDFs that other apps let Lumen open only once, Lumen also remembers the name, address and time of opening, until newer ones replace them or you delete the search index.
+- **PDFs from other apps:** when you open a PDF from another app, Lumen stores that PDF's text in the search index and keeps its permission to read that one file, so that you can search and open it again. Your library lists these PDFs under "Other apps". Text and permission are removed the first time Lumen runs after 7 days without opening the PDF, when Android ends the permission, or when you remove the PDF. The file is never copied. Lumen does not store the text of PDFs you open with a password. Where a PDF can be opened only once, Lumen remembers its name, address and time of opening, for the last 8 of them, until you delete the search index.
 - **Reading progress:** the last page you viewed per document, stored locally.
 
 ## Data sent off your device

@@ -9,11 +9,13 @@ import androidx.work.WorkManager
 import com.lumen.app.data.db.dao.BookmarkDao
 import com.lumen.app.data.db.dao.DocumentDao
 import com.lumen.app.data.db.dao.DocumentTitleDao
+import com.lumen.app.data.db.dao.ExternalOpenDao
 import com.lumen.app.data.db.dao.FolderStatsRow
 import com.lumen.app.data.db.dao.PageDao
 import com.lumen.app.data.db.entity.BookmarkEntity
 import com.lumen.app.data.db.entity.DocumentEntity
 import com.lumen.app.data.db.entity.DocumentTitleEntity
+import com.lumen.app.data.db.entity.ExternalOpenEntity
 import com.lumen.app.data.fs.SafRepository
 import com.lumen.app.data.repository.LibraryRepository
 import com.lumen.app.di.ApplicationScope
@@ -50,8 +52,14 @@ class LibraryViewModel @Inject constructor(
     private val safRepository: SafRepository,
     private val renameDocumentFileUseCase: RenameDocumentFileUseCase,
     private val externalDocuments: ExternalDocuments,
+    externalOpenDao: ExternalOpenDao,
     @ApplicationScope private val appScope: CoroutineScope,
 ) : ViewModel() {
+
+    /** The PDFs from other apps that Lumen can open again, last opened first. */
+    // @spec LIB-OTH-001
+    val otherAppPdfs: StateFlow<List<ExternalOpenEntity>> = externalOpenDao.observeRecent(ExternalOpenDao.ALL)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     // Null until the first emission so the UI can tell "loading" from "empty"
     // and not flash the no-folders state at a populated library.
@@ -296,7 +304,7 @@ class LibraryViewModel @Inject constructor(
             val (name, request) = when {
                 folder != null && libraryRepository.hasPermissionFor(folder) ->
                     "index_$folder" to IndexWorker.buildRequest(folder, force = true, onlyDocUri = doc.uri)
-                doc.ephemeralExpiresAt != null && safRepository.hasPersistedRead(Uri.parse(doc.uri)) ->
+                doc.ephemeralExpiresAt != null && safRepository.mayRead(Uri.parse(doc.uri)) ->
                     "index_external_${doc.uri}" to
                         IndexWorker.buildExternalRequest(Uri.parse(doc.uri), doc.filename, force = true)
                 // Nothing could read it again, so it keeps what it has.

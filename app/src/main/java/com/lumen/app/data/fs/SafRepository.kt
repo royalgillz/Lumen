@@ -1,8 +1,14 @@
 package com.lumen.app.data.fs
 
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
+import android.content.ClipData
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Process
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -40,6 +46,10 @@ class SafRepository @Inject constructor(
         private val KEY_LAST_AUTO_RESCAN_AT = longPreferencesKey("last_auto_rescan_at")
         // A later change of the stored search text needs a new key, which starts the pass again.
         private val KEY_SEARCH_TEXT_V2 = longPreferencesKey("search_text_v2_upgraded_to")
+
+        // shortcut: Android allows an app 100 to 150 jobs, WorkManager's included; past this
+        // many PDFs a week the viewer offers to pick the file, as for any other lent PDF.
+        private const val MAX_HELD_READS = 50
     }
 
     val hasCompletedOnboarding: Flow<Boolean> = dataStore.data.map { prefs ->
@@ -152,11 +162,48 @@ class SafRepository @Inject constructor(
         if (uriString !in receivedThisRun) releasePersistedRead(uriString)
     }
 
-    /** Releases any persisted read grant held for a deleted external-opens row —
+    private val jobScheduler get() = context.getSystemService(JobScheduler::class.java)
+
+    // Negative, because WorkManager numbers its own jobs from 0.
+    private fun heldReadJobId(uri: Uri) = uri.toString().hashCode() or Int.MIN_VALUE
+
+    private fun heldReads(): List<Uri> = jobScheduler.allPendingJobs
+        .filter { it.service.className == HeldReadJob::class.java.name }
+        .mapNotNull { it.clipData?.getItemAt(0)?.uri }
+
+    /**
+     * Keeps read access to [uri] for [ms] after its app has closed it; false when Android
+     * refuses. Most apps lend a PDF only while it is on screen. A waiting job keeps the
+     * permission it was scheduled with, so nothing has to be copied. It ends early when the
+     * phone restarts, or when Lumen or the other app is updated or force-stopped.
+     */
+    // @spec LIB-EXT-026
+    fun keepRead(uri: Uri, ms: Long): Boolean {
+        if (hasPersistedRead(uri)) return true
+        return runCatching {
+            val held = heldReads()
+            if (uri !in held && held.size >= MAX_HELD_READS) return false
+            jobScheduler.schedule(
+                JobInfo.Builder(heldReadJobId(uri), ComponentName(context, HeldReadJob::class.java))
+                    .setMinimumLatency(ms)
+                    .setClipData(ClipData.newRawUri(null, uri), Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    .build()
+            ) == JobScheduler.RESULT_SUCCESS
+        }.getOrDefault(false)
+    }
+
+    /** Whether Lumen has a permission to read [uri] now, lasting or lent. */
+    // @spec LIB-EXT-027
+    fun mayRead(uri: Uri): Boolean = hasPersistedRead(uri) || context.checkUriPermission(
+        uri, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION,
+    ) == PackageManager.PERMISSION_GRANTED
+
+    /** Gives up any read access kept for a deleted external-opens row —
      *  the app never retains access to a document it no longer references. */
     // @spec LIB-REC-007
     fun releasePersistedRead(uriString: String) {
         val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return
+        jobScheduler.cancel(heldReadJobId(uri))
         val held = context.contentResolver.persistedUriPermissions.any {
             it.uri == uri && it.isReadPermission
         }
@@ -186,12 +233,12 @@ class SafRepository @Inject constructor(
     suspend fun anyLibraryTreeCovers(docUri: String): Boolean =
         anyLibraryTreeCovers(dataStore.data.first()[KEY_FOLDER_URIS].orEmpty(), docUri)
 
-    /** Every persisted non-tree (single-document) read grant currently held —
+    /** Every single document Lumen keeps read access to —
      *  the startup orphan sweep's input (LIB-EXT-020). */
-    fun persistedDocGrantUris(): List<String> =
+    fun keptReadUris(): List<String> =
         context.contentResolver.persistedUriPermissions
             .filter { it.isReadPermission && it.uri.pathSegments.firstOrNull() != "tree" }
-            .map { it.uri.toString() }
+            .map { it.uri.toString() } + heldReads().map { it.toString() }
 
     /**
      * The library folder that holds [docUri] and whose tree grant is actually held right

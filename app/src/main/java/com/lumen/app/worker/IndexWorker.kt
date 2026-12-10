@@ -111,6 +111,20 @@ class IndexWorker @AssistedInject constructor(
             .filter { needsIndexing(rows[it.uri.toString()], it, redoBefore(it.uri.toString())) }
             .sortedBy { (rows[it.uri.toString()]?.indexAttempts ?: 0) > 0 }
 
+        // Every file is listed before the first is read, so the Library shows the real total.
+        // @spec LIB-IDX-018
+        documentDao.addMissing(
+            todo.map {
+                DocumentEntity(
+                    uri = it.uri.toString(),
+                    filename = it.filename,
+                    treeUri = folderUri.toString(),
+                    lastModified = it.lastModified,
+                    sizeBytes = it.sizeBytes,
+                )
+            }
+        )
+
         todo.forEachIndexed { index, pdf ->
             val position = pdfs.size - todo.size + index
             setProgress(workDataOf(KEY_PROGRESS to position, KEY_TOTAL to pdfs.size))
@@ -225,10 +239,11 @@ class IndexWorker @AssistedInject constructor(
 
         // Access died between enqueue and run (or the provider is gone):
         // nothing was written, nothing to clean up.
-        val pdf = queryExternalPdf(docUri) ?: return Result.failure()
+        val pdf = externalDocuments.describe(docUri, inputData.getString(KEY_EXTERNAL_DISPLAY_NAME))
+            ?: return Result.failure()
         if (!showProgress(pdf.filename)) return Result.retry()
 
-        val expiresAt = System.currentTimeMillis() + EPHEMERAL_TTL_MS
+        val expiresAt = inputData.getLong(KEY_OPENED_AT, System.currentTimeMillis()) + EPHEMERAL_TTL_MS
         // Restamp an existing row UP FRONT: the re-index merge deliberately
         // carries the row's OLD expiry for the whole multi-minute pass, and a
         // concurrent purge trigger (every folder pass runs one) must never
@@ -242,42 +257,13 @@ class IndexWorker @AssistedInject constructor(
             redoBefore = inputData.getLong(KEY_REDO_BEFORE, 0L),
             ephemeralExpiresAt = expiresAt,
         )
-        // Rolling TTL: this pass exists because the document was just opened,
-        // so whatever row survives it (fresh, merged, or skip-because-unchanged)
+        // Rolling TTL: whatever row survives this pass (fresh, merged, or skip-because-unchanged)
         // gets the full window. The DAO's ephemeral-only condition keeps a
         // permanent row from ever being demoted.
         // @spec LIB-EXT-004, LIB-EXT-014
         documentDao.setEphemeralExpiry(uriStr, expiresAt)
         return if (done) Result.success() else Result.retry()
     }
-
-    /** Metadata for a single external document, queried directly (no tree to
-     *  scan). Null when the resolver can't see the document any more. */
-    private fun queryExternalPdf(docUri: Uri): PdfFile? = runCatching {
-        // No projection: some providers fail on a column they don't have.
-        context.contentResolver.query(docUri, null, null, null, null)?.use { c ->
-            if (!c.moveToFirst()) return@use null
-            val nameCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            val modCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
-            val sizeCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-            PdfFile(
-                uri = docUri,
-                filename = c.stringOrNull(nameCol)
-                    ?: inputData.getString(KEY_EXTERNAL_DISPLAY_NAME)
-                    ?: "PDF",
-                // 0 when the provider omits the column — sameFileContents
-                // already falls back to size equality for exactly that case.
-                lastModified = c.longOrZero(modCol),
-                sizeBytes = c.longOrZero(sizeCol),
-            )
-        }
-    }.getOrNull()
-
-    private fun android.database.Cursor.stringOrNull(col: Int): String? =
-        if (col >= 0 && !isNull(col)) getString(col)?.takeIf { it.isNotBlank() } else null
-
-    private fun android.database.Cursor.longOrZero(col: Int): Long =
-        if (col >= 0 && !isNull(col)) getLong(col) else 0L
 
     private fun buildForegroundInfo(text: String): ForegroundInfo {
         ensureNotificationChannel()
@@ -325,6 +311,8 @@ class IndexWorker @AssistedInject constructor(
         const val KEY_REDO_ONLY_URI = "redo_only_uri"
         /** Presence switches the worker into single-document ephemeral mode. */
         const val KEY_EXTERNAL_DOC_URI = "external_doc_uri"
+        /** When the document was last opened: its 7 days start there. */
+        const val KEY_OPENED_AT = "opened_at"
         /** Fallback filename when the provider won't answer a name query. */
         const val KEY_EXTERNAL_DISPLAY_NAME = "external_display_name"
 
@@ -365,12 +353,14 @@ class IndexWorker @AssistedInject constructor(
             docUri: Uri,
             displayName: String? = null,
             force: Boolean = false,
+            openedAt: Long = System.currentTimeMillis(),
         ): OneTimeWorkRequest =
             OneTimeWorkRequestBuilder<IndexWorker>()
                 .setInputData(
                     workDataOf(
                         KEY_EXTERNAL_DOC_URI to docUri.toString(),
                         KEY_EXTERNAL_DISPLAY_NAME to displayName,
+                        KEY_OPENED_AT to openedAt,
                         KEY_REDO_BEFORE to if (force) System.currentTimeMillis() else 0L,
                     )
                 )

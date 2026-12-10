@@ -28,6 +28,13 @@ interface DocumentDao {
     @Update
     suspend fun update(doc: DocumentEntity)
 
+    /** Adds the documents Lumen has no row for yet. */
+    // One transaction: `uri` is not unique, and two passes can overlap on a folder.
+    // @spec LIB-IDX-018
+    @Transaction
+    suspend fun addMissing(docs: List<DocumentEntity>) =
+        docs.forEach { if (getByUri(it.uri) == null) upsert(it) }
+
     // Library-facing: the Library/Documents lists never show ephemeral docs.
     // @spec LIB-EXT-003
     @Query("SELECT * FROM documents WHERE ephemeralExpiresAt IS NULL ORDER BY addedAt DESC")
@@ -115,6 +122,7 @@ interface DocumentDao {
         joinBookmarkNotes(oldUri, newUri)
         moveBookmarks(oldUri, newUri)
         moveTitle(oldUri, newUri)
+        dropUnreadCopy(oldUri, newUri, newTree)
         keepLatestOpen(oldUri, newUri)
         moveRowIfMissing(oldUri, newUri, newTree)
     }
@@ -143,6 +151,16 @@ interface DocumentDao {
             "WHERE d.uri IN (:oldUri, :newUri)) WHERE uri = :newUri"
     )
     suspend fun keepLatestOpen(oldUri: String, newUri: String)
+
+    // A copy that is only listed so far must not stop one with text from moving there.
+    // @spec LIB-DUP-003, LIB-IDX-018
+    @Query(
+        "DELETE FROM documents WHERE uri = :newUri AND treeUri = :newTree AND status = 'pending' " +
+            "AND lastOpenedAt IS NULL AND NOT EXISTS (SELECT 1 FROM pages WHERE docId = documents.id) " +
+            "AND EXISTS (SELECT 1 FROM documents o JOIN pages p ON p.docId = o.id " +
+            "WHERE o.uri = :oldUri AND o.ephemeralExpiresAt IS NULL)"
+    )
+    suspend fun dropUnreadCopy(oldUri: String, newUri: String, newTree: String)
 
     // Keeps the pages, the recognised text and the last-opened time.
     @Query(
@@ -289,7 +307,7 @@ interface DocumentDao {
     // can never be demoted into the purge's reach.
     // @spec LIB-EXT-003, LIB-EXT-004
     @Query(
-        """UPDATE documents SET ephemeralExpiresAt = :expiresAt
+        """UPDATE documents SET ephemeralExpiresAt = MAX(ephemeralExpiresAt, :expiresAt)
            WHERE uri = :uri AND ephemeralExpiresAt IS NOT NULL"""
     )
     suspend fun setEphemeralExpiry(uri: String, expiresAt: Long): Int

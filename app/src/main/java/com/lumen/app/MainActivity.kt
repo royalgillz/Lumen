@@ -77,6 +77,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.rescanIfDue()
+                viewModel.checkExternalAccess()
                 viewModel.shouldAskForNotifications.collect { if (it) askForNotificationsOnce() }
             }
         }

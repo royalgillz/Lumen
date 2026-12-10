@@ -31,10 +31,16 @@ class IndexExternalDocumentUseCase @Inject constructor(
      *   Callers gate on it; passing false is a programming error.
      * @param displayName last-known provider display name, threaded to the
      *   worker as a fallback filename should the provider stop answering.
+     * @param fileChanged the address holds another file than the one whose text is stored.
      */
-    suspend operator fun invoke(docUri: String, grantPersists: Boolean, displayName: String? = null) {
+    suspend operator fun invoke(
+        docUri: String,
+        grantPersists: Boolean,
+        displayName: String? = null,
+        fileChanged: Boolean = false,
+    ) {
         require(grantPersists) { "Ephemeral indexing is persisted-grant-only" }
-        when (externalIndexAction(documentDao.getByUri(docUri))) {
+        when (externalIndexAction(documentDao.getByUri(docUri), fileChanged)) {
             ExternalIndexAction.BUMP_TTL -> {
                 // Conditional in the DAO: a purge can reap the row between the
                 // read above and this write — 0 rows updated falls through to
@@ -79,9 +85,13 @@ enum class ExternalIndexAction {
  * failed document has used its attempts, only the user can start another pass.
  */
 // @spec LIB-EXT-016
-internal fun externalIndexAction(existing: DocumentEntity?): ExternalIndexAction = when {
+internal fun externalIndexAction(
+    existing: DocumentEntity?,
+    fileChanged: Boolean = false,
+): ExternalIndexAction = when {
     existing == null -> ExternalIndexAction.ENQUEUE
     existing.ephemeralExpiresAt == null -> ExternalIndexAction.SKIP_LIBRARY_DOC
+    fileChanged -> ExternalIndexAction.ENQUEUE
     existing.status == DocumentEntity.STATUS_INDEXED -> ExternalIndexAction.BUMP_TTL
     existing.status == DocumentEntity.STATUS_ERROR &&
         existing.indexAttempts >= DocumentIndexer.MAX_ATTEMPTS -> ExternalIndexAction.BUMP_TTL

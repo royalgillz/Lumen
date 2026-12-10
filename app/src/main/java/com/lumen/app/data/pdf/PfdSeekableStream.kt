@@ -3,10 +3,14 @@ package com.lumen.app.data.pdf
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.StructStat
 import com.artifex.mupdf.fitz.Document
 import com.artifex.mupdf.fitz.SeekableInputStream
 import java.io.FileInputStream
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 
 /**
  * Adapts a [ParcelFileDescriptor] obtained from SAF to MuPDF's [SeekableInputStream].
@@ -26,6 +30,44 @@ class PfdSeekableStream private constructor(
 
     private val channel = fis.channel
     private var closed = false
+
+    /** The file as it was when it was opened. */
+    private val stat: StructStat? = runCatching { Os.fstat(pfd.fileDescriptor) }.getOrNull()
+
+    /** Whether [later], the same document opened again, holds something else. */
+    // @spec VIEW-SESS-003
+    fun differsFrom(later: PfdSeekableStream): Boolean {
+        val a = stat ?: return false
+        val b = later.stat ?: return false
+        return when {
+            a.st_size != b.st_size -> true
+            a.st_mtime == b.st_mtime -> false
+            // Written over in place: this descriptor already shows the new contents.
+            a.st_ino == b.st_ino && a.st_dev == b.st_dev -> true
+            // Some apps write a new temporary file each time theirs is opened.
+            else -> !sameBytes(later)
+        }
+    }
+
+    // Reads by position: MuPDF may be using this stream at the same time.
+    private fun sameBytes(other: PfdSeekableStream): Boolean {
+        val mine = ByteBuffer.allocate(65_536)
+        val theirs = ByteBuffer.allocate(65_536)
+        var at = 0L
+        while (true) {
+            channel.fill(mine, at)
+            other.channel.fill(theirs, at)
+            if (mine != theirs) return false
+            if (!mine.hasRemaining()) return true
+            at += mine.remaining()
+        }
+    }
+
+    private fun FileChannel.fill(buffer: ByteBuffer, from: Long) {
+        buffer.clear()
+        while (buffer.hasRemaining() && read(buffer, from + buffer.position()) >= 0) Unit
+        buffer.flip()
+    }
 
     override fun seek(offset: Long, whence: Int): Long {
         val newPos = when (whence) {

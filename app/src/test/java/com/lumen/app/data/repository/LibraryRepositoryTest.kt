@@ -115,12 +115,21 @@ class LibraryRepositoryTest {
 
     // @spec LIB-DUP-003
     @Test
-    fun documentANewInnerFolderHasNotReadYet_movesThereWithItsText() = runBlocking {
+    fun documentANewInnerFolderHasNotReadYet_movesThereWithItsText() = movesWithItsText(listed = false)
+
+    // @spec LIB-DUP-003, LIB-IDX-018
+    @Test
+    fun documentANewInnerFolderHasOnlyListed_movesThereWithItsText() = movesWithItsText(listed = true)
+
+    private fun movesWithItsText(listed: Boolean) = runBlocking {
         library.addFolder(docs)
         add(inDocs, docs, lastOpenedAt = 20)
         val id = db.documentDao().getByUri(inDocs)!!.id
         db.pageDao().insert(PageEntity(docId = id, pageNumber = 0))
         library.addFolder(work)
+        if (listed) {
+            db.documentDao().addMissing(listOf(DocumentEntity(uri = inWork, filename = "a.pdf", treeUri = work.toString())))
+        }
 
         library.removeVanishedDocuments(docs, emptySet(), library.foldersInside(docs))
 

@@ -96,6 +96,12 @@
                 android:resource="@xml/widget_search_info" />
         </receiver>
 
+        <!-- Keeps permission to read a PDF that another app lent, without copying it -->
+        <service
+            android:name=".data.fs.HeldReadJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
         <!-- WorkManager foreground service, must declare type to match FOREGROUND_SERVICE_DATA_SYNC -->
         <service
             android:name="androidx.work.impl.foreground.SystemForegroundService"

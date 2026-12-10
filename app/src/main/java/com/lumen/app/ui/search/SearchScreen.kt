@@ -1634,7 +1634,7 @@ private fun RecentDocumentRow(
                 // Continue-reading framing when a position exists; the plain
                 // page count otherwise.
                 // @spec LIB-PRG-003, LIB-PLU-001
-                text = progressLabel ?: quantity(doc.pageCount, "page"),
+                text = progressLabel ?: if (doc.pageCount > 0) quantity(doc.pageCount, "page") else "Not indexed",
                 style = MaterialTheme.typography.labelSmall,
                 color = if (progressLabel != null) {
                     MaterialTheme.colorScheme.primary
@@ -1662,13 +1662,14 @@ private fun RecentDocumentRow(
 // @spec SEARCH-UI-007, SEARCH-UI-011, SEARCH-UI-012, SEARCH-UI-013
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ExternalRecentRow(
+internal fun ExternalRecentRow(
     docUri: String,
     displayName: String,
-    expired: Boolean,
-    keepFilePickApplies: Boolean,
+    expired: Boolean = false,
+    keepFilePickApplies: Boolean = false,
+    caption: String = externalRecentCaption(expired, keepFilePickApplies),
     onClick: () -> Unit,
-    onKeepAccess: () -> Unit,
+    onKeepAccess: () -> Unit = {},
     onRemove: () -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
@@ -1722,7 +1723,7 @@ private fun ExternalRecentRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = externalRecentCaption(expired, keepFilePickApplies),
+                    text = caption,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,

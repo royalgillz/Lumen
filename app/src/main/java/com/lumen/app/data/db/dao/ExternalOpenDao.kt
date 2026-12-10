@@ -14,6 +14,9 @@ interface ExternalOpenDao {
     companion object {
         /** How many one-off opens are remembered, and how many rows the recents list shows. */
         const val KEEP = 8
+
+        /** No limit, for [observeRecent]. */
+        const val ALL = -1
     }
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -76,7 +79,7 @@ interface ExternalOpenDao {
     }
 
     // Only what can be opened again: a one-off permission is usually gone by now.
-    // @spec SEARCH-UI-004
+    // @spec SEARCH-UI-004, LIB-OTH-001
     @Query(
         "SELECT * FROM external_opens WHERE persisted = 1 AND accessLost = 0 " +
             "ORDER BY lastOpenedAt DESC LIMIT :limit"
@@ -107,6 +110,10 @@ interface ExternalOpenDao {
     // @spec LIB-EXT-005
     @Query("UPDATE external_opens SET offerDismissed = 1 WHERE docUri = :docUri")
     suspend fun setOfferDismissed(docUri: String)
+
+    // @spec LIB-EXT-027
+    @Query("SELECT * FROM external_opens WHERE persisted = 1")
+    suspend fun lastingOpens(): List<ExternalOpenEntity>
 
     /** Enumerated before a wipe so persisted grants can be released first. */
     @Query("SELECT docUri FROM external_opens")

@@ -101,6 +101,19 @@ class IndexWorkerTest {
         assertEquals(DocumentEntity.STATUS_INDEXED, status(a))
     }
 
+    // @spec LIB-IDX-018
+    @Test
+    fun everyFileIsListed_beforeTheFirstIsRead() {
+        val seen = mutableListOf<List<String?>>()
+        onRead = { seen += listOf(a, b, c).map { status(it) } }
+
+        repeat(2) { run(IndexWorker.buildRequest(folder)) }
+
+        val (done, now, waits) = listOf("indexed", "indexing", "pending")
+        assertEquals(listOf(listOf(now, waits, waits), listOf(done, now, waits), listOf(done, done, now)), seen)
+        assertEquals("one row each", 3, runBlocking { db.documentDao().observeAll().first().size })
+    }
+
     // @spec LIB-DUP-002, LIB-DUP-003
     @Test
     fun folderInsideTheLibraryFolder_isReadOnce_andComesBackWhenItIsRemoved() {

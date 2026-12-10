@@ -98,7 +98,7 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 ExternalOpensGate.mutex.withLock {
-                    safRepository.persistedDocGrantUris().forEach { uri ->
+                    safRepository.keptReadUris().forEach { uri ->
                         val referenced = externalOpenDao.getByUri(uri) != null ||
                             documentDao.getByUri(uri) != null
                         if (!referenced) safRepository.releaseOrphanedRead(uri)
@@ -150,6 +150,12 @@ class MainViewModel @Inject constructor(
                 safRepository.setLastAutoRescanAt(System.currentTimeMillis())
             }
         }
+    }
+
+    /** Called at every activity start: the other app may have been updated meanwhile. */
+    // @spec LIB-EXT-027
+    fun checkExternalAccess() {
+        viewModelScope.launch(Dispatchers.IO + logFailure) { externalDocuments.dropUnreachable() }
     }
 
     /** Persistable read grant for an external VIEW-intent PDF, when offered. */

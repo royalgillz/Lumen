@@ -13,6 +13,7 @@ import com.lumen.app.data.ocr.OcrPageReader
 import com.lumen.app.data.pdf.PdfTextExtractor
 import com.lumen.app.data.text.TextNormalizer
 import com.lumen.app.domain.model.DocumentTitles
+import com.lumen.app.ui.common.ThumbnailCache
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -67,6 +68,7 @@ class DocumentIndexer internal constructor(
             docId = unfinished.id
             documentDao.updateStatus(docId, DocumentEntity.STATUS_INDEXING)
         } else {
+            if (existing != null) ThumbnailCache.forget(uri)
             // REPLACE drops the old row's pages with it. The merge preserves identity
             // and user recency; this pass owns the extraction columns.
             // @spec LIB-TTL-009

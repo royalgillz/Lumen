@@ -15,6 +15,7 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.lumen.app.data.db.entity.DocumentEntity
+import com.lumen.app.ui.common.lastPageFor
 import com.lumen.app.ui.library.IndexHealthCard
 import com.lumen.app.ui.library.RenameDocumentDialogHost
 import com.lumen.app.ui.library.LibraryDocumentSheetHost
@@ -24,6 +25,7 @@ import com.lumen.app.ui.library.savedPageOf
 import com.lumen.app.ui.library.LostAccessBanner
 import com.lumen.app.ui.library.NothingIndexedState
 import com.lumen.app.ui.library.libraryDocumentsItems
+import com.lumen.app.ui.library.otherAppsItems
 import com.lumen.app.ui.library.sortLibrary
 import com.lumen.app.ui.search.SearchScreen
 import com.lumen.app.ui.search.SearchViewModel
@@ -58,6 +60,8 @@ fun DocumentsScreen(
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { libraryViewModel.recheckFolderAccess() }
     var gridMode by rememberSaveable { mutableStateOf(true) }
     var bookmarkedOnly by rememberSaveable { mutableStateOf(false) }
+    val otherAppPdfs by libraryViewModel.otherAppPdfs.collectAsState()
+    var otherAppsChosen by rememberSaveable { mutableStateOf<Boolean?>(null) }
     // URI, not entity: survives rotation (rememberSaveable) and re-resolves
     // against the live list so a vanished document simply closes the dialog.
     // @spec LIB-TTL-010
@@ -94,7 +98,18 @@ fun DocumentsScreen(
     }
 
     val libraryIdleContent: LazyListScope.() -> Unit = {
-        if (isContentLoaded && folders.isEmpty() && documents.isEmpty()) {
+        val noFolders = folders.isEmpty() && documents.isEmpty()
+        val showsOtherApps = isContentLoaded && otherAppsItems(
+            pdfs = otherAppPdfs,
+            selected = otherAppsChosen ?: noFolders,
+            customTitles = customTitles,
+            onSelect = { otherAppsChosen = it },
+            onOpen = { onOpenDocument(it.docUri, it.displayName, lastPageFor(lastPages, it.docUri) ?: 0) },
+            onRemove = { libraryViewModel.removeExternal(it.docUri) },
+        )
+        if (showsOtherApps) {
+            // Nothing of the library folders.
+        } else if (isContentLoaded && noFolders) {
             item { LibraryEmptyState(onPick = { folderPickerLauncher.launch(it) }) }
         } else if (isContentLoaded) {
             if (lostPermissionFolders.isNotEmpty()) {

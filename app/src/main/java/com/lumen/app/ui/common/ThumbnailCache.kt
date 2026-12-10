@@ -27,6 +27,11 @@ object ThumbnailCache {
 
     fun get(key: String): Bitmap? = cache.get(key)?.takeIf { !it.isRecycled }
 
+    /** For a file whose contents changed. */
+    // @spec VIEW-SESS-003
+    fun forget(uriString: String) =
+        cache.snapshot().keys.filter { it.startsWith("$uriString#") }.forEach { cache.remove(it) }
+
     fun put(key: String, bitmap: Bitmap) {
         cache.put(key, bitmap)
     }

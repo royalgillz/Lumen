@@ -137,7 +137,7 @@ class SettingsViewModel @Inject constructor(
         return sawUnfinished
     }
 
-    /** Releases every persisted non-tree DOCUMENT grant (external opens, plus
+    /** Releases every kept non-tree DOCUMENT grant (external opens, plus
      *  any orphans older builds left behind) straight from the resolver's own
      *  list; library folder TREE grants are untouched. */
     private fun releasePersistedDocumentGrants() {
@@ -153,6 +153,8 @@ class SettingsViewModel @Inject constructor(
                 } catch (_: SecurityException) {
                 }
             }
+        // @spec LIB-EXT-026
+        safRepository.keptReadUris().forEach { safRepository.releasePersistedRead(it) }
     }
 
     fun addFolder(treeUri: Uri) {

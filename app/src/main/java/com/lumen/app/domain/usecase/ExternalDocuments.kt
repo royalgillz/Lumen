@@ -2,13 +2,18 @@ package com.lumen.app.domain.usecase
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import androidx.work.ExistingWorkPolicy
 import androidx.work.WorkManager
 import com.lumen.app.data.db.dao.DocumentDao
 import com.lumen.app.data.db.dao.ExternalOpenDao
 import com.lumen.app.data.db.entity.DocumentEntity
+import com.lumen.app.data.fs.PdfFile
 import com.lumen.app.data.fs.SafRepository
 import com.lumen.app.domain.model.ExternalOpensGate
 import com.lumen.app.worker.IndexWorker
+import com.lumen.app.worker.needsIndexing
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -82,6 +87,76 @@ class ExternalDocuments @Inject constructor(
         }
     }
 
+    /**
+     * Lets the PDFs that no longer open leave quietly, so that nothing offers a dead entry.
+     * One whose permission has ended is forgotten. One that Lumen may read but that is not
+     * there is only hidden: its memory card can come back.
+     */
+    // @spec LIB-EXT-027
+    suspend fun dropUnreachable() = withContext(Dispatchers.IO) {
+        for (open in externalOpenDao.lastingOpens()) {
+            val uri = Uri.parse(open.docUri)
+            if (isThere(uri) != open.accessLost) continue
+            ExternalOpensGate.mutex.withLock {
+                when {
+                    // Asked again: it can have been opened anew since.
+                    isThere(uri) -> {
+                        externalOpenDao.markPersisted(open.docUri)
+                        // Its text went when it was hidden.
+                        workManager.enqueueUniqueWork(
+                            "index_external_${open.docUri}",
+                            ExistingWorkPolicy.KEEP,
+                            IndexWorker.buildExternalRequest(uri, open.displayName, openedAt = open.lastOpenedAt),
+                        )
+                    }
+                    safRepository.mayRead(uri) -> {
+                        documentDao.deleteEphemeral(open.docUri)
+                        externalOpenDao.markAccessLost(open.docUri)
+                    }
+                    else -> forget(open.docUri)
+                }
+            }
+        }
+    }
+
+    // Listed first: opening a file in the cloud can download it.
+    private fun isThere(uri: Uri): Boolean = runCatching {
+        context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val size = c.getColumnIndex(OpenableColumns.SIZE)
+            c.moveToFirst() && size >= 0 && c.getLong(size) > 0
+        }
+    }.getOrNull() == true || runCatching {
+        context.contentResolver.openFileDescriptor(uri, "r")?.use { } != null
+    }.getOrDefault(false)
+
+    /** What the app that owns [uri] says about the file; null when it cannot be read any more. */
+    // shortcut: many of these apps report no time, so a new file of exactly the same size at
+    // the same address counts as unchanged; compare a checksum if that ever shows up.
+    fun describe(uri: Uri, fallbackName: String?): PdfFile? = runCatching {
+        // No projection: some providers fail on a column they don't have.
+        context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            if (!c.moveToFirst()) return@use null
+            fun col(name: String) = c.getColumnIndex(name).takeIf { it >= 0 && !c.isNull(it) }
+            PdfFile(
+                uri = uri,
+                filename = col(OpenableColumns.DISPLAY_NAME)?.let(c::getString)?.takeIf { it.isNotBlank() }
+                    ?: fallbackName ?: "PDF",
+                lastModified = col(DocumentsContract.Document.COLUMN_LAST_MODIFIED)?.let(c::getLong) ?: 0L,
+                sizeBytes = col(OpenableColumns.SIZE)?.let(c::getLong)
+                    ?: context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize.coerceAtLeast(0L) }
+                    ?: 0L,
+            )
+        }
+    }.getOrNull()
+
+    /** Whether the file at [uri] is no longer the one whose text is stored: apps reuse an
+     *  address for the next PDF. */
+    // @spec LIB-EXT-016
+    suspend fun fileChanged(uri: String): Boolean = withContext(Dispatchers.IO) {
+        val stored = documentDao.getByUri(uri) ?: return@withContext false
+        describe(Uri.parse(uri), null)?.let { needsIndexing(stored, it, redoBefore = 0L) } ?: false
+    }
+
     /** [to] is the same PDF and stays: it gets what the user attached to [from], which goes. */
     // @spec LIB-EXT-003, LIB-EXT-022
     suspend fun handOver(from: String, to: String) {
@@ -108,6 +183,7 @@ class ExternalDocuments @Inject constructor(
         if (documentDao.markOpened(uri, now) > 0) return
         documentDao.setEphemeralExpiry(uri, now + IndexWorker.EPHEMERAL_TTL_MS)
         externalOpenDao.getByUri(uri)?.let { open ->
+            if (open.persisted) safRepository.keepRead(Uri.parse(uri), IndexWorker.EPHEMERAL_TTL_MS)
             externalOpenDao.recordOpen(open.copy(lastOpenedAt = now)).forEach { forget(it) }
         }
     }

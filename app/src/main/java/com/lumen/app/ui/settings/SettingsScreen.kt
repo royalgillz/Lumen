@@ -481,7 +481,7 @@ private fun DataCard(onDeleteIndex: () -> Unit) {
                 "Deletes the searchable text of your PDFs and your recently opened list. " +
                     "Your PDF files, bookmarks and notes stay. " +
                     "Lumen builds the index again by itself.\n\n" +
-                    "PDFs from other apps that you keep searchable stay for 7 days after you last open them. " +
+                    "PDFs you open from other apps stay for 7 days after you last open them. " +
                     "Deleting the index removes those too.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
