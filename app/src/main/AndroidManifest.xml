@@ -108,6 +108,12 @@
             android:foregroundServiceType="dataSync"
             tools:node="merge" />
 
+        <!-- ML Kit's usage records have nowhere to go: without a backend its transport
+             library drops them instead of storing them. -->
+        <service
+            android:name="com.google.android.datatransport.runtime.backends.TransportBackendDiscovery"
+            tools:node="remove" />
+
         <!-- Disable default WorkManager initializer so Hilt can provide WorkerFactory -->
         <provider
             android:name="androidx.startup.InitializationProvider"
@@ -117,6 +123,10 @@
             <meta-data
                 android:name="androidx.work.WorkManagerInitializer"
                 android:value="androidx.startup.InitializationProvider"
+                tools:node="remove" />
+            <!-- Would ask Google Play services for an emoji font at every start -->
+            <meta-data
+                android:name="androidx.emoji2.text.EmojiCompatInitializer"
                 tools:node="remove" />
         </provider>
 
