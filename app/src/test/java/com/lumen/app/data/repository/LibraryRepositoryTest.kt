@@ -24,6 +24,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Test
@@ -102,7 +103,7 @@ class LibraryRepositoryTest {
 
         val nested = library.foldersInside(docs)
         assertEquals(listOf(work), nested)
-        library.removeVanishedDocuments(docs, setOf(own), nested)
+        library.removeVanishedDocuments(docs, setOf(own), nested, listedAt = Long.MAX_VALUE)
 
         assertEquals(setOf(own, inWork), db.documentDao().observeAll().first().map { it.uri }.toSet())
         val bookmarks = db.bookmarkDao().observeForDocument(inWork).first()
@@ -111,6 +112,19 @@ class LibraryRepositoryTest {
         assertEquals("My name", db.documentTitleDao().getTitle(inWork))
         assertEquals("the copy opened last knows the place", 7, saf.getLastPage(inWork))
         assertEquals(20L, db.documentDao().getByUri(inWork)!!.lastOpenedAt)
+    }
+
+    // The user can save a PDF into the folder while its files are being listed.
+    // @spec LIB-SAVE-002
+    @Test
+    fun aDocumentSavedAfterTheListing_stays() = runBlocking {
+        library.addFolder(docs)
+        add(inDocs, docs)
+        val saved = db.documentDao().getByUri(inDocs)!!.addedAt
+        library.removeVanishedDocuments(docs, emptySet(), emptyList(), listedAt = saved)
+        assertNotNull(db.documentDao().getByUri(inDocs))
+        library.removeVanishedDocuments(docs, emptySet(), emptyList(), listedAt = saved + 1)
+        assertNull(db.documentDao().getByUri(inDocs))
     }
 
     // @spec LIB-DUP-003
@@ -140,7 +154,7 @@ class LibraryRepositoryTest {
             db.pageDao().insert(PageEntity(docId = db.documentDao().getByUri(inWork)!!.id, pageNumber = 0))
         }
 
-        library.removeVanishedDocuments(docs, emptySet(), library.foldersInside(docs))
+        library.removeVanishedDocuments(docs, emptySet(), library.foldersInside(docs), listedAt = Long.MAX_VALUE)
 
         val moved = db.documentDao().observeAll().first().single()
         assertEquals(listOf(id, inWork, work.toString(), 20L), listOf(moved.id, moved.uri, moved.treeUri, moved.lastOpenedAt))

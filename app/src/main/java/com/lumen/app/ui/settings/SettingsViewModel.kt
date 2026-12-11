@@ -55,9 +55,10 @@ class SettingsViewModel @Inject constructor(
 
     // Appearance choices; parsing applies the LIGHT / THREE_TAB defaults.
     // @spec SET-APPEAR-001, SET-APPEAR-002
-    val themeMode: StateFlow<ThemeMode> = safRepository.themeMode
-        .map { ThemeMode.fromPref(it) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ThemeMode.LIGHT)
+    // Null until loaded: a guess would tick the wrong choice for a moment.
+    val themeMode: StateFlow<ThemeMode?> = safRepository.themeMode
+        .map<String?, ThemeMode?> { ThemeMode.fromPref(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     // No navLayout read flow here: the Navigation toggle's selected state comes
     // from the applied mode the navigation host passes down (NAV-010) — a flow
@@ -75,11 +76,11 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun setThemeMode(mode: ThemeMode) {
-        viewModelScope.launch { safRepository.saveThemeMode(mode.name) }
+        appScope.launch { safRepository.saveThemeMode(mode.name) }
     }
 
     fun setNavLayout(layout: NavLayoutMode) {
-        viewModelScope.launch { safRepository.saveNavLayout(layout.name) }
+        appScope.launch { safRepository.saveNavLayout(layout.name) }
     }
 
     val lostPermissionFolders: StateFlow<Set<Uri>> = libraryRepository.lostPermissionFolders
@@ -158,7 +159,7 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun addFolder(treeUri: Uri) {
-        viewModelScope.launch {
+        appScope.launch {
             addFolderUseCase(treeUri)?.let { _notice.value = alreadyIncludedMessage(treeUri, it) }
         }
     }

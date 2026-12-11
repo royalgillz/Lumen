@@ -3,7 +3,9 @@ package com.lumen.app.worker
 import android.app.ActivityManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
@@ -17,6 +19,7 @@ import androidx.work.OneTimeWorkRequest
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import com.lumen.app.MainActivity
 import com.lumen.app.R
 import com.lumen.app.data.db.dao.DocumentDao
 import com.lumen.app.data.db.dao.PageDao
@@ -94,6 +97,7 @@ class IndexWorker @AssistedInject constructor(
 
         // @spec LIB-DUP-002
         val nested = libraryRepository.foldersInside(folderUri)
+        val listedAt = System.currentTimeMillis()
         val scanned = try {
             pdfScanner.scanTree(folderUri, skip = nested)
         } catch (e: Exception) {
@@ -105,7 +109,7 @@ class IndexWorker @AssistedInject constructor(
 
         // Before the reading, so that files deleted from the phone leave the index
         // even when a long pass is stopped.
-        libraryRepository.removeVanishedDocuments(folderUri, pdfs.map { it.uri.toString() }.toSet(), nested)
+        libraryRepository.removeVanishedDocuments(folderUri, pdfs.map { it.uri.toString() }.toSet(), nested, listedAt)
 
         val rows = documentDao.getByTreeUri(folderUri.toString()).associateBy { it.uri }
         val todo = pdfs.filter { needsIndexing(rows[it.uri.toString()], it, redoBefore(it.uri.toString())) }
@@ -301,7 +305,17 @@ class IndexWorker @AssistedInject constructor(
     private fun buildForegroundInfo(text: String): ForegroundInfo {
         ensureNotificationChannel()
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_notification)
+            // The launcher's own intent: any other would put a second Lumen over an open picker.
+            // @spec LIB-IDX-020
+            .setContentIntent(
+                PendingIntent.getActivity(
+                    applicationContext, 0,
+                    Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                        .setClass(applicationContext, MainActivity::class.java),
+                    PendingIntent.FLAG_IMMUTABLE,
+                )
+            )
             .setContentTitle("Indexing PDFs")
             .setContentText(text)
             .setOngoing(true)
@@ -353,6 +367,7 @@ class IndexWorker @AssistedInject constructor(
         // @spec LIB-EXT-004
         const val EPHEMERAL_TTL_MS = 7L * 24 * 60 * 60 * 1000
 
+        private const val REDO_TAG = "redo:"
         private const val CHANNEL_ID = "lumen_indexing"
         private const val NOTIFICATION_ID = 1001
 
@@ -366,18 +381,32 @@ class IndexWorker @AssistedInject constructor(
             folderUri: Uri,
             force: Boolean = false,
             onlyDocUri: String? = null,
+            redoBefore: Long = if (force) System.currentTimeMillis() else 0L,
         ): OneTimeWorkRequest =
             OneTimeWorkRequestBuilder<IndexWorker>()
                 .setInputData(
                     workDataOf(
                         KEY_FOLDER_URI to folderUri.toString(),
-                        KEY_REDO_BEFORE to if (force) System.currentTimeMillis() else 0L,
+                        KEY_REDO_BEFORE to redoBefore,
                         KEY_REDO_ONLY_URI to onlyDocUri,
                     )
                 )
                 .addTag(TAG)
+                .apply { if (redoBefore > 0) addTag("$REDO_TAG$redoBefore ${onlyDocUri.orEmpty()}") }
                 .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.SECONDS)
                 .build()
+
+        /** The re-index of [folderUri] that work with these [tags] was started for, once more;
+         *  null for an ordinary pass. WorkManager tells the tags of waiting work, not its input. */
+        // @spec LIB-IDX-010
+        fun sameRedo(folderUri: Uri, tags: Set<String>): OneTimeWorkRequest? {
+            val redo = tags.firstOrNull { it.startsWith(REDO_TAG) }?.removePrefix(REDO_TAG) ?: return null
+            return buildRequest(
+                folderUri,
+                onlyDocUri = redo.substringAfter(' ').ifEmpty { null },
+                redoBefore = redo.substringBefore(' ').toLong(),
+            )
+        }
 
         /** Single-document ephemeral request. Carries the shared [TAG] so the
          *  existing cancel-all-index-work and gating paths see it too. */

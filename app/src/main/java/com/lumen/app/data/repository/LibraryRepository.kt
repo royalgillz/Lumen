@@ -100,16 +100,18 @@ class LibraryRepository @Inject constructor(
     /**
      * Drops documents of [folderUri] that its scan no longer lists; the FK cascade cleans up
      * their pages. A file that now belongs to one of the [nested] library folders moves there,
-     * or hands over what the user attached to it when that folder has it already.
+     * or hands over what the user attached to it when that folder has it already. A document
+     * saved after [listedAt] stays: that scan could not see it.
      * Structurally unable to touch ephemeral documents: idUrisByTreeUri leaves them out,
      * only the TTL purge may delete them.
      */
-    // @spec LIB-EXT-003, LIB-DUP-003
-    suspend fun removeVanishedDocuments(folderUri: Uri, seen: Set<String>, nested: List<Uri>) {
+    // @spec LIB-EXT-003, LIB-DUP-003, LIB-SAVE-002
+    suspend fun removeVanishedDocuments(folderUri: Uri, seen: Set<String>, nested: List<Uri>, listedAt: Long) {
         documentDao.idUrisByTreeUri(folderUri.toString()).filter { it.uri !in seen }.forEach { row ->
             ownerOf(row.uri, nested)?.let { moveUserData(row.uri, it) }
-            // Unless the row itself became the owner's copy.
-            if (documentDao.getById(row.id)?.uri == row.uri) documentDao.delete(row.id)
+            // Unless the row itself became the owner's copy, or was saved after the listing.
+            val gone = documentDao.getById(row.id)?.let { it.uri == row.uri && it.addedAt < listedAt }
+            if (gone == true) documentDao.delete(row.id)
         }
     }
 

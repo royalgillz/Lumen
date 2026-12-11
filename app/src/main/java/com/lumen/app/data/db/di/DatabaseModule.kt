@@ -35,7 +35,9 @@ object DatabaseModule {
                 LumenDatabase.MIGRATION_14_15,
                 LumenDatabase.MIGRATION_15_16,
             )
-            .fallbackToDestructiveMigration(true)
+            // Versions 1 and 2 were never released. For any other version a
+            // missing one must fail in development, not wipe bookmarks and titles on a phone.
+            .fallbackToDestructiveMigrationFrom(true, 1, 2)
             .addCallback(object : RoomDatabase.Callback() {
                 override fun onOpen(db: SupportSQLiteDatabase) {
                     db.execSQL("PRAGMA foreign_keys = ON")

@@ -16,13 +16,11 @@ enum class ExternalRecentTap {
 
 /**
  * Whether the per-file keep-access re-pick is the applicable escape hatch for
- * [offer]. LUMEN_PDFS_FLOW is never exclusive of the file re-pick (the offer
- * matrix presents them together), so both map to the picker; ADD_FOLDER and
- * NONE do not — those rows keep the normal open attempt.
+ * [offer]. ADD_FOLDER and NONE keep the normal open attempt.
  */
 // @spec SEARCH-UI-012
 fun keepFilePickApplies(offer: ExternalAccessOffer): Boolean =
-    offer == ExternalAccessOffer.KEEP_FILE || offer == ExternalAccessOffer.LUMEN_PDFS_FLOW
+    offer == ExternalAccessOffer.KEEP_FILE
 
 /** Tap behavior of an external recents row from its two honest facts. */
 // @spec SEARCH-UI-012

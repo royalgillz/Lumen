@@ -71,16 +71,7 @@ class ExternalAccessPickerTargetsTest {
 
     // @spec LIB-EXT-013
     @Test
-    fun downloads_isTheOnDiskDownloadFolder() {
-        assertEquals(
-            "content://$extAuthority/document/primary%3ADownload",
-            ExternalAccessPickerTargets.downloadsInitialUri(),
-        )
-    }
-
-    // @spec LIB-EXT-013
-    @Test
-    fun lumenPdfs_isTheGuidedFlowFolder() {
+    fun lumenPdfs_isTheSaveFolder() {
         assertEquals(
             "content://$extAuthority/document/primary%3ADownload%2FLumen-pdfs",
             ExternalAccessPickerTargets.lumenPdfsInitialUri(),

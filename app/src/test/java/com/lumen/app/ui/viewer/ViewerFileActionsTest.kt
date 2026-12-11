@@ -31,6 +31,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import com.lumen.app.data.fs.savePdfCopy
 
 /** Save a copy, print streaming and external links. */
 @RunWith(RobolectricTestRunner::class)

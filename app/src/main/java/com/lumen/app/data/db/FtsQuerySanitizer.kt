@@ -78,7 +78,8 @@ object FtsQuerySanitizer {
             .map { run -> run.split(TextNormalizer.GLUE).filter { it.isNotEmpty() } }
             .filter { it.isNotEmpty() }
 
-    /** FTS metacharacters plus the separator `/`. */
-    private val SEPARATORS = Regex("""["*()^/]""")
+    /** FTS metacharacters, `/`, and what ends a sentence: "visa?" is the word visa, not a
+     *  name with a symbol in it like C++. */
+    private val SEPARATORS = Regex("""["*()^/?!;？！；]""")
     private val WHITESPACE = Regex("\\s+")
 }

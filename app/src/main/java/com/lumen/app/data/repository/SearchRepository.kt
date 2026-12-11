@@ -321,10 +321,10 @@ class SearchRepository @Inject constructor(
      *  index it says why, because no other search can find the file. */
     // @spec SEARCH-QRY-013
     private fun filenameMatchText(status: String): String = when (status) {
-        DocumentEntity.STATUS_INDEXED -> "Filename matches your query."
-        DocumentEntity.STATUS_ENCRYPTED -> "Filename matches your query. Needs a password."
-        DocumentEntity.STATUS_ERROR -> "Filename matches your query. Its text could not be read."
-        else -> "Filename matches your query. Not indexed yet."
+        DocumentEntity.STATUS_INDEXED -> "Name matches your query."
+        DocumentEntity.STATUS_ENCRYPTED -> "Name matches your query. Needs a password."
+        DocumentEntity.STATUS_ERROR -> "Name matches your query. Its text could not be read."
+        else -> "Name matches your query. Not indexed yet."
     }
 
     /** One phrase against one name target: single tokens keep the lane's

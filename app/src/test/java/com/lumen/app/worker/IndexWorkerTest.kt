@@ -11,6 +11,7 @@ import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundUpdater
 import androidx.work.ListenableWorker
 import androidx.work.OneTimeWorkRequest
@@ -29,12 +30,15 @@ import com.lumen.app.data.pdf.PdfTextExtractor
 import com.lumen.app.data.repository.InMemoryPreferences
 import com.lumen.app.data.repository.LibraryRepository
 import com.lumen.app.domain.usecase.ExternalDocuments
+import com.lumen.app.domain.usecase.IndexLibraryUseCase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Before
 import org.junit.Rule
@@ -104,6 +108,38 @@ class IndexWorkerTest {
 
         assertEquals(listOf(a), read)
         assertEquals(DocumentEntity.STATUS_INDEXED, status(a))
+    }
+
+    // After a failure Android lets a pass wait, for hours at worst.
+    // @spec SEARCH-STAT-003
+    @Test
+    fun indexNow_replacesAPassThatWaits() {
+        val index = IndexLibraryUseCase(library, work.workManager)
+        fun pass() = work.workManager.getWorkInfosForUniqueWork("index_$folder").get().single().id
+        runBlocking { index() }
+        val waiting = pass()
+        runBlocking { index() }
+        assertEquals(waiting, pass())
+        runBlocking { index(ExistingWorkPolicy.REPLACE) }
+        assertNotEquals(waiting, pass())
+    }
+
+    // @spec SEARCH-STAT-003, LIB-IDX-010
+    @Test
+    fun indexNow_doesNotLoseAReindexThatWaits() {
+        run(IndexWorker.buildRequest(folder))
+        val name = "index_$folder"
+        val redo = IndexWorker.buildRequest(folder, force = true, onlyDocUri = b)
+        work.workManager.enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, redo).result.get()
+
+        runBlocking { IndexLibraryUseCase(library, work.workManager)(ExistingWorkPolicy.REPLACE) }
+
+        val now = work.workManager.getWorkInfosForUniqueWork(name).get().single()
+        assertNotEquals(redo.id, now.id)
+        read.clear()
+        run(IndexWorker.sameRedo(folder, now.tags)!!)
+        assertEquals(listOf(b), read)
+        assertNull(IndexWorker.sameRedo(folder, IndexWorker.buildRequest(folder).tags))
     }
 
     // @spec LIB-IDX-018

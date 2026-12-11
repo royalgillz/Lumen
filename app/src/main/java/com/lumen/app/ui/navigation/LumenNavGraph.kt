@@ -23,6 +23,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavDestination.Companion.hierarchy
@@ -192,28 +193,28 @@ fun LumenNavGraph(
         stackRoot = stackRoot,
         onStackRootChange = { stackRoot = it },
     )
+}
 
-    // A stale root (the mode changed since the stack was rooted) must never be
-    // revealed by the system back control: on the mode home, back exits the
-    // app; on any other tab, back retargets to the mode home. Composed AFTER
-    // the scaffold: the back dispatcher is LIFO and the NavHost registers the
-    // NavController's own pop callback during its composition — this guard
-    // must register later to win while enabled. It is disabled on bar-less
-    // routes, so the viewer's and onboarding's own BackHandlers keep priority
-    // there.
-    // NavLayoutSwitchRoboTest exercises this wiring through the same shared
-    // functions; the harness there mirrors this host by hand and must be kept
-    // in step.
-    // @spec NAV-015
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val backTarget = backGuardTarget(currentRoute, layoutMode, stackRoot)
-    BackHandler(enabled = backTarget != null) {
-        val target = backTarget ?: return@BackHandler
-        if (currentRoute == target) {
-            context.findActivity()?.finish()
-        } else {
-            navController.navigate(target) { barNavOptions(stackRoot) }
-        }
+/**
+ * A stale root (the mode changed since the stack was rooted) must never be revealed by the
+ * system back control: on the mode home back leaves the app, on any other tab it goes to the
+ * mode home. The first thing in each tab: the dispatcher asks the handler that came last
+ * first, so this one beats the NavHost's own pop and gives way to the screen's (Back clears a
+ * search). Beside the scaffold it came before the NavHost, which a scaffold composes late.
+ */
+// @spec NAV-015
+@Composable
+internal fun StaleRootBackGuard(
+    navController: NavHostController,
+    route: String,
+    layoutMode: NavLayoutMode,
+    stackRoot: String,
+    onExit: () -> Unit,
+) {
+    val target = backGuardTarget(route, layoutMode, stackRoot)
+    BackHandler(enabled = target != null) {
+        if (target == route) onExit()
+        else target?.let { navController.navigate(it) { barNavOptions(stackRoot) } }
     }
 }
 
@@ -229,6 +230,8 @@ private fun LumenScaffold(
     stackRoot: String,
     onStackRootChange: (String) -> Unit,
 ) {
+    val context = LocalContext.current
+    val exit = { context.findActivity()?.finish(); Unit }
     Scaffold(
         bottomBar = {
             if (currentRoute in tabRoutes) {
@@ -285,6 +288,7 @@ private fun LumenScaffold(
                 })
             }
             composable(Screen.Search.route) {
+                StaleRootBackGuard(navController, Screen.Search.route, layoutMode, stackRoot, exit)
                 SearchScreen(
                     onResultClick = { uri, page, filename, keyword, occurrence ->
                         // singleTop so a double-tap can't stack two viewer copies.
@@ -300,6 +304,7 @@ private fun LumenScaffold(
                 )
             }
             composable(Screen.Library.route) {
+                StaleRootBackGuard(navController, Screen.Library.route, layoutMode, stackRoot, exit)
                 LibraryScreen(
                     onOpenDocument = { uri, filename, page ->
                         navController.navigate(pdfViewerRoute(uri, page = page, filename = filename)) {
@@ -310,6 +315,7 @@ private fun LumenScaffold(
             }
             // @spec NAV-002 — registered in both modes; only the bar varies.
             composable(Screen.Documents.route) {
+                StaleRootBackGuard(navController, Screen.Documents.route, layoutMode, stackRoot, exit)
                 DocumentsScreen(
                     onResultClick = { uri, page, filename, keyword, occurrence ->
                         navController.navigate(pdfViewerRoute(uri, page, filename, keyword, occurrence)) {
@@ -327,6 +333,7 @@ private fun LumenScaffold(
             // state — the graph's own value can never go stale mid-switch.
             // @spec NAV-010
             composable(Screen.Settings.route) {
+                StaleRootBackGuard(navController, Screen.Settings.route, layoutMode, stackRoot, exit)
                 SettingsScreen(
                     appliedNavLayout = layoutMode,
                     onOpenEval = { navController.navigate(Screen.Eval.route) },

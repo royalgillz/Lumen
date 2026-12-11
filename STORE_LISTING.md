@@ -36,12 +36,12 @@ No internet. No accounts. No tracking. Lumen has NO internet permission at all �
 — WHY LUMEN —
 
 • Full-text PDF search — search the contents of your PDFs, not just file names
-• Find text in scanned PDFs — built-in offline OCR reads scanned and image-only documents so you can search them too
+• Find text in scanned PDFs — built-in offline OCR reads scanned and image-only documents so you can search them too (English and other languages with Latin letters)
 • Jump to the exact page — every result links to the page and highlights the match inside the built-in PDF viewer
 • 100% offline — works on a plane, in a basement, anywhere, with zero signal
 • Truly private — no internet permission, no analytics, no ads, no data collection of any kind
 • Fast — results appear as you type, even across hundreds of documents
-• Lightweight on storage — Lumen never copies your PDFs; it reads them in place
+• Lightweight on storage — Lumen reads your PDFs in place and only makes a copy when you save one
 
 — HOW IT WORKS —
 
@@ -59,11 +59,9 @@ No internet. No accounts. No tracking. Lumen has NO internet permission at all �
 
 — PRIVACY YOU CAN VERIFY —
 
-Lumen ships with NO internet permission — you can confirm this in the app's built-in Privacy Audit screen and in the app's permissions on Google Play. No Firebase, no analytics SDKs, no crash reporting, no advertising. Your search index lives in a local database on your device and nowhere else. Delete it any time from Settings.
+Lumen ships with NO internet permission — you can confirm this in the app's built-in Privacy details and in the app's permissions on Google Play. No Firebase, no analytics SDKs, no crash reporting, no advertising. Your search index lives in a local database on your device and nowhere else. Delete it any time from Settings.
 
 Lumen is open source. Source code: github.com/royalgillz/Lumen
-
-Keywords: PDF search, search PDF, find text in PDF, offline PDF reader, full text search, document search, PDF finder, scanned PDF OCR, search inside PDF, private PDF viewer, PDF text search offline.
 ```
 
 ---
@@ -83,7 +81,7 @@ Keywords: PDF search, search PDF, find text in PDF, offline PDF reader, full tex
 1. **Search results** — query typed, filename + `p. N` badge + highlighted snippet
 2. **PDF viewer** with the search match highlighted on the page
 3. **Library** — indexed folders + document grid
-4. **Privacy Audit** screen (your strongest differentiator — show "No internet permission")
+4. **Privacy details** (your strongest differentiator — show "No internet permission")
 5. Onboarding / "100% offline" hero
 6. (optional) Filters / OCR result on a scanned doc
 

@@ -48,6 +48,15 @@ interface RenameDao {
         rekeyDocument(oldUri, newUri, newFilename)
     }
 
+    /** The file just created at [uri] has nothing to do with what a deleted one left there. */
+    // @spec LIB-SAVE-002
+    @Transaction
+    suspend fun forgetLeftovers(uri: String) {
+        deleteDocumentByUri(uri)
+        deleteTitles(listOf(uri))
+        deleteBookmarksAt(uri)
+    }
+
     /**
      * An in-place provider rename (the returned URI equals the old one): the
      * document's identity is unchanged, so only the stored filename moves and

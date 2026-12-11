@@ -90,7 +90,7 @@ class ExternalAccessOffersTest {
     }
 
     // Pre-30 the picker grants anything: roots and restricted paths included.
-    // @spec LIB-EXT-008, LIB-EXT-010
+    // @spec LIB-EXT-008, LIB-EXT-009
     @Test
     fun addFolder_onApi29_forEveryDeviceStorageLocation() {
         assertEquals(ExternalAccessOffer.ADD_FOLDER, decide(downloadsRootDoc, apiLevel = 29))
@@ -139,14 +139,12 @@ class ExternalAccessOffersTest {
         )
     }
 
-    // ── LUMEN_PDFS_FLOW: Download root on API >= 30 ───────────────────────
-
-    // @spec LIB-EXT-010
+    // @spec LIB-EXT-009
     @Test
-    fun lumenPdfsFlow_forDownloadRootDocumentsOnApi30Plus() {
-        assertEquals(ExternalAccessOffer.LUMEN_PDFS_FLOW, decide(downloadsRootDoc, apiLevel = 30))
-        assertEquals(ExternalAccessOffer.LUMEN_PDFS_FLOW, decide(downloadsRootDoc, apiLevel = 34))
+    fun keepFile_forDownloadRootDocumentsOnApi30Plus() {
+        assertEquals(ExternalAccessOffer.KEEP_FILE, decide(downloadsRootDoc, apiLevel = 30))
+        assertEquals(ExternalAccessOffer.KEEP_FILE, decide(downloadsRootDoc, apiLevel = 34))
         // The restriction names "the Download directory" without a volume.
-        assertEquals(ExternalAccessOffer.LUMEN_PDFS_FLOW, decide(sdDownloadsDoc, apiLevel = 34))
+        assertEquals(ExternalAccessOffer.KEEP_FILE, decide(sdDownloadsDoc, apiLevel = 34))
     }
 }

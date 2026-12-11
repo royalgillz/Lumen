@@ -170,6 +170,38 @@ interface DocumentDao {
     )
     suspend fun moveRowIfMissing(oldUri: String, newUri: String, newTree: String)
 
+    /** Turns the row of a PDF from another app into the library row of its copy, unless the
+     *  copy has been read already or the stored text is of a file of another size. */
+    // @spec LIB-SAVE-002
+    @Transaction
+    suspend fun moveToLibrary(
+        oldUri: String, newUri: String, tree: String, filename: String, lastModified: Long, size: Long, now: Long,
+    ) {
+        dropUnreadSavedCopy(oldUri, newUri, size)
+        moveRowToLibrary(oldUri, newUri, tree, filename, lastModified, size, now)
+    }
+
+    // The folder pass lists every file before it reads the first.
+    // @spec LIB-SAVE-002, LIB-IDX-018
+    @Query(
+        "DELETE FROM documents WHERE uri = :newUri AND status = 'pending' AND EXISTS (" +
+            "SELECT 1 FROM documents o JOIN pages p ON p.docId = o.id WHERE o.uri = :oldUri " +
+            "AND o.ephemeralExpiresAt IS NOT NULL AND o.sizeBytes = :size AND (o.status = 'indexed' " +
+            "OR NOT EXISTS (SELECT 1 FROM pages WHERE docId = documents.id)))"
+    )
+    suspend fun dropUnreadSavedCopy(oldUri: String, newUri: String, size: Long)
+
+    @Query(
+        "UPDATE documents SET uri = :newUri, treeUri = :tree, filename = :filename, lastModified = :lastModified, " +
+            "addedAt = :now, ephemeralExpiresAt = NULL, " +
+            "status = CASE status WHEN 'indexing' THEN 'pending' ELSE status END " +
+            "WHERE uri = :oldUri AND ephemeralExpiresAt IS NOT NULL AND sizeBytes = :size " +
+            "AND NOT EXISTS (SELECT 1 FROM documents WHERE uri = :newUri)"
+    )
+    suspend fun moveRowToLibrary(
+        oldUri: String, newUri: String, tree: String, filename: String, lastModified: Long, size: Long, now: Long,
+    )
+
     /** Every document the user bookmarked or renamed, in the library or not. */
     @Query("SELECT docUri FROM bookmarks UNION SELECT docUri FROM document_titles")
     suspend fun userDataUris(): List<String>
@@ -337,7 +369,7 @@ interface DocumentDao {
     // @spec VIEW-EXT-011
     @Query(
         "SELECT uri FROM documents WHERE sizeBytes = :size AND uri != :exceptUri " +
-            "AND (status = 'indexed' OR ephemeralExpiresAt IS NOT NULL)"
+            "AND (status != 'error' OR ephemeralExpiresAt IS NOT NULL)"
     )
     suspend fun searchableUrisOfSize(size: Long, exceptUri: String): List<String>
 }

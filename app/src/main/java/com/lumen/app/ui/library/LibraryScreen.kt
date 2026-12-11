@@ -22,8 +22,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,6 +42,7 @@ import android.widget.Toast
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Edit
@@ -52,7 +55,6 @@ import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
@@ -63,6 +65,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -73,16 +76,11 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
-import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.Switch
-import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -95,9 +93,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -137,7 +135,6 @@ fun LibraryScreen(
 ) {
     val documentsOrNull by viewModel.documents.collectAsState()
     val foldersOrNull by viewModel.folders.collectAsState()
-    val isContentLoaded = documentsOrNull != null && foldersOrNull != null
     val documents = documentsOrNull.orEmpty()
     val folders = foldersOrNull.orEmpty()
     val isIndexing by viewModel.isIndexing.collectAsState()
@@ -155,7 +152,9 @@ fun LibraryScreen(
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.recheckFolderAccess() }
 
     val snackbarHostState = remember { SnackbarHostState() }
-    var gridMode by rememberSaveable { mutableStateOf(true) }
+    val gridMode by viewModel.gridMode.collectAsState()
+    val isContentLoaded = documentsOrNull != null && foldersOrNull != null && gridMode != null
+    val gridColumns = libraryGridColumns(LocalConfiguration.current.screenWidthDp)
     var bookmarkedOnly by rememberSaveable { mutableStateOf(false) }
     val otherAppPdfs by viewModel.otherAppPdfs.collectAsState()
     var otherAppsChosen by rememberSaveable { mutableStateOf<Boolean?>(null) }
@@ -227,6 +226,8 @@ fun LibraryScreen(
                 }
             }
 
+            // Above the list: a list keeps its place, so a warning that joins it later is out of sight.
+            // @spec LIB-CNT-007
             if (lostPermissionFolders.isNotEmpty()) {
                 LostAccessBanner(folderCount = lostPermissionFolders.size)
             }
@@ -235,7 +236,13 @@ fun LibraryScreen(
                 // First load still in flight — render nothing rather than flashing
                 // the "No folders added yet" state at a populated library.
             } else if (folders.isEmpty() && documents.isEmpty() && otherAppPdfs.isEmpty()) {
-                LibraryEmptyState(onPick = { folderPickerLauncher.launch(it) })
+                // A phone on its side is too low for it.
+                Column(
+                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    LibraryEmptyState(onPick = { folderPickerLauncher.launch(it) })
+                }
             } else {
                 val noFolders = folders.isEmpty() && documents.isEmpty()
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
@@ -280,10 +287,10 @@ fun LibraryScreen(
                             customTitles = customTitles,
                             lastPages = lastPages,
                             bookmarkedOnly = bookmarkedOnly,
-                            gridMode = gridMode,
+                            gridColumns = if (gridMode == true) gridColumns else 0,
                             sortOrder = sortOrder,
                             onToggleBookmarkedOnly = { bookmarkedOnly = !bookmarkedOnly },
-                            onToggleGrid = { gridMode = !gridMode },
+                            onToggleGrid = { viewModel.setGridMode(gridMode != true) },
                             onSetSortOrder = { viewModel.setSortOrder(it) },
                             onTapDocument = { viewModel.showDocumentDetail(it) },
                             onLongPressDocument = { renameTargetUri = it.uri },
@@ -371,7 +378,7 @@ internal fun IndexHealthCard(
         onClick = { expanded = !expanded },
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp),
+            .padding(horizontal = 16.dp, vertical = 4.dp),
         shape = RoundedCornerShape(12.dp),
         tonalElevation = 1.dp,
     ) {
@@ -479,7 +486,7 @@ internal fun IndexHealthCard(
                             )
                             Text(
                                 text = if (doc.status == DocumentEntity.STATUS_ENCRYPTED) {
-                                    "Password-protected — can't be indexed yet"
+                                    "Password-protected. You can open it, but not search inside it."
                                 } else {
                                     "Indexing failed"
                                 },
@@ -527,9 +534,9 @@ private fun DocumentRow(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 3.dp)
+            .padding(horizontal = 16.dp, vertical = 3.dp)
             .combinedClickable(onClick = onTap, onLongClick = onLongPress),
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(12.dp),
         tonalElevation = 1.dp,
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
@@ -546,7 +553,7 @@ private fun DocumentRow(
                     modifier = Modifier.size(22.dp),
                 )
                 Column(modifier = Modifier.weight(1f).padding(start = 10.dp)) {
-                    Text(text = displayTitle, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(text = displayTitle, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (displayTitle != doc.filename) {
                         Text(
                             text = doc.filename,
@@ -706,6 +713,7 @@ private fun DocumentGridCard(
             Text(
                 text = displayTitle,
                 style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -758,6 +766,7 @@ private fun DocumentDetailSheet(
     doc: DocumentEntity,
     displayTitle: String,
     ocrPageCount: Int,
+    unreadPageCount: Int,
     bookmarks: List<BookmarkEntity>,
     onReindex: () -> Unit,
     onOpenPdf: () -> Unit,
@@ -815,6 +824,8 @@ private fun DocumentDetailSheet(
         if (doc.pageCount > 0) {
             DetailRow("Pages", doc.pageCount.toString())
             DetailRow("OCR pages", "$ocrPageCount of ${doc.pageCount}")
+            // @spec LIB-DET-001
+            if (unreadPageCount > 0) DetailRow("Couldn't be read", quantity(unreadPageCount, "page"))
         }
         DetailRow("File size", formatBytes(doc.sizeBytes))
         // Embedded PDF metadata, labeled as such — an ugly-but-real value
@@ -1102,7 +1113,7 @@ internal fun NothingIndexedState(isIndexing: Boolean, onIndexNow: () -> Unit) {
             if (isIndexing) {
                 "They appear here as Lumen finds them."
             } else {
-                "Lumen checks your folders by itself. To start now, tap Index now."
+                "If your folders hold PDFs, tap Index now. If not, add another folder."
             },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1134,8 +1145,10 @@ internal fun LostAccessBanner(folderCount: Int) {
         // searchable); this banner, not the count model, carries the condition.
         // @spec LIB-CNT-005
         Text(
-            text = "${quantity(folderCount, "folder")} " +
-                "lost access — remove and re-add in Settings › Data.",
+            // Removing it would throw away its index.
+            // @spec LIB-CNT-007
+            text = "${quantity(folderCount, "folder")} lost access. " +
+                "Add ${if (folderCount == 1) "it" else "them"} again in Settings › Data.",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onBackground,
             modifier = Modifier.weight(1f),
@@ -1370,6 +1383,7 @@ internal fun LibraryDocumentSheetHost(
 ) {
     val selectedDocument by viewModel.selectedDocument.collectAsState()
     val selectedDocOcrPages by viewModel.selectedDocOcrPages.collectAsState()
+    val selectedDocUnreadPages by viewModel.selectedDocUnreadPages.collectAsState()
     val selectedDocBookmarks by viewModel.selectedDocBookmarks.collectAsState()
     val customTitles by viewModel.customTitles.collectAsState()
     val lastPages by viewModel.lastPages.collectAsState()
@@ -1432,6 +1446,7 @@ internal fun LibraryDocumentSheetHost(
                 doc = doc,
                 displayTitle = DocumentTitles.displayTitle(customTitles[doc.uri], doc.derivedTitle, doc.filename),
                 ocrPageCount = selectedDocOcrPages,
+                unreadPageCount = selectedDocUnreadPages,
                 bookmarks = selectedDocBookmarks,
                 onReindex = {
                     // Re-index THIS document only; the pass skips unchanged neighbours.
@@ -1483,7 +1498,7 @@ internal fun LazyListScope.otherAppsItems(
     if (pdfs.isEmpty()) return false
     item(key = "other-apps-switch") {
         SingleChoiceSegmentedButtonRow(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
         ) {
             listOf("Your folders", "Other apps (${pdfs.size})").forEachIndexed { index, label ->
                 SegmentedButton(
@@ -1516,16 +1531,20 @@ internal fun LazyListScope.otherAppsItems(
     return true
 }
 
+/** How many cards fit side by side: two on a phone, more on a wide screen. */
+// @spec LIB-GRID-002
+internal fun libraryGridColumns(screenWidthDp: Int): Int = maxOf(2, screenWidthDp / 180)
+
 /** The documents list: header with count + sort/bookmark/grid controls, then
- *  rows or a two-column grid. */
-// @spec LIB-SORT-001
+ *  rows, or a grid when [gridColumns] is not 0. */
+// @spec LIB-SORT-001, LIB-GRID-002
 internal fun LazyListScope.libraryDocumentsItems(
     visibleDocuments: List<DocumentEntity>,
     bookmarkCounts: Map<String, Int>,
     customTitles: Map<String, String>,
     lastPages: Map<String, Int>,
     bookmarkedOnly: Boolean,
-    gridMode: Boolean,
+    gridColumns: Int,
     sortOrder: LibrarySortOrder,
     onToggleBookmarkedOnly: () -> Unit,
     onToggleGrid: () -> Unit,
@@ -1534,7 +1553,7 @@ internal fun LazyListScope.libraryDocumentsItems(
     onLongPressDocument: (DocumentEntity) -> Unit,
     onRetryDocument: (DocumentEntity) -> Unit,
 ) {
-    item {
+    item(key = "documents-header") {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1548,8 +1567,9 @@ internal fun LazyListScope.libraryDocumentsItems(
                 } else {
                     "Documents (${visibleDocuments.size})"
                 },
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onBackground,
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box {
@@ -1583,7 +1603,17 @@ internal fun LazyListScope.libraryDocumentsItems(
                         }
                     }
                 }
-                IconButton(onClick = onToggleBookmarkedOnly) {
+                IconButton(
+                    onClick = onToggleBookmarkedOnly,
+                    // The same pale green as the chosen tab.
+                    colors = IconButtonDefaults.iconButtonColors(
+                        containerColor = if (bookmarkedOnly) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                        } else {
+                            Color.Transparent
+                        },
+                    ),
+                ) {
                     Icon(
                         imageVector = if (bookmarkedOnly) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
                         contentDescription = if (bookmarkedOnly) {
@@ -1600,8 +1630,9 @@ internal fun LazyListScope.libraryDocumentsItems(
                 }
                 IconButton(onClick = onToggleGrid) {
                     Icon(
-                        imageVector = if (gridMode) Icons.Default.ViewAgenda else Icons.Default.GridView,
-                        contentDescription = if (gridMode) "Switch to list view" else "Switch to grid view",
+                        imageVector = if (gridColumns > 0) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
+                        contentDescription = if (gridColumns > 0) "Switch to list view" else "Switch to grid view",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
@@ -1617,7 +1648,7 @@ internal fun LazyListScope.libraryDocumentsItems(
             )
         }
     }
-    if (!gridMode) {
+    if (gridColumns == 0) {
         items(visibleDocuments, key = { it.id }) { doc ->
             DocumentRow(
                 doc = doc,
@@ -1633,11 +1664,20 @@ internal fun LazyListScope.libraryDocumentsItems(
             )
         }
     } else {
-        items(visibleDocuments.chunked(2), key = { it.first().id }) { chunk ->
+        // One item per document, and the last of each row draws it: the list restores its place
+        // by number, and a row number means other documents after the phone is turned.
+        // @spec LIB-GRID-003
+        items(visibleDocuments.size, key = { visibleDocuments[it].id }) { index ->
+            val column = index % gridColumns
+            if (column != gridColumns - 1 && index != visibleDocuments.lastIndex) return@items
+            val chunk = visibleDocuments.subList(index - column, index + 1)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                    // Cards side by side end level.
+                    // @spec LIB-GRID-002
+                    .height(IntrinsicSize.Max)
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 chunk.forEach { doc ->
@@ -1647,14 +1687,12 @@ internal fun LazyListScope.libraryDocumentsItems(
                         bookmarkCount = bookmarkCounts[doc.uri] ?: 0,
                         progressLabel = lastPageFor(lastPages, doc.uri)
                             ?.let { readingProgressLabel(it, doc.pageCount) },
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
                         onTap = { onTapDocument(doc) },
                         onLongPress = { onLongPressDocument(doc) },
                     )
                 }
-                if (chunk.size == 1) {
-                    Spacer(Modifier.weight(1f))
-                }
+                repeat(gridColumns - chunk.size) { Spacer(Modifier.weight(1f)) }
             }
         }
     }

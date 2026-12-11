@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.RectF
 import android.net.Uri
 import android.os.Build
+import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.lumen.app.data.db.FtsQuerySanitizer
@@ -29,6 +30,7 @@ import com.lumen.app.domain.model.ExternalAccessFeature
 import com.lumen.app.domain.usecase.ExternalDocuments
 import com.lumen.app.domain.usecase.IndexExternalDocumentUseCase
 import com.lumen.app.domain.usecase.KeepExternalAccessUseCase
+import com.lumen.app.domain.usecase.SaveToLumenPdfsUseCase
 import com.lumen.app.ui.common.ThumbnailCache
 import com.lumen.app.worker.IndexWorker
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -40,6 +42,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -81,6 +84,7 @@ class PdfViewerViewModel @Inject constructor(
     private val indexExternalDocument: IndexExternalDocumentUseCase,
     private val keepExternalAccessUseCase: KeepExternalAccessUseCase,
     private val externalDocuments: ExternalDocuments,
+    private val saveToLumenPdfsUseCase: SaveToLumenPdfsUseCase,
     @ApplicationScope private val appScope: CoroutineScope,
 ) : AndroidViewModel(application) {
 
@@ -194,6 +198,7 @@ class PdfViewerViewModel @Inject constructor(
             // @spec VIEW-EXT-003
             _externalAccess.value = null
             _redirect.value = null
+            _askForSaveFolder.value = false
             _displayTitle.value = null
         }
         externalDocuments.forgetMove(uriString)
@@ -239,7 +244,7 @@ class PdfViewerViewModel @Inject constructor(
                             // Another app can hand over a PDF Lumen already has under a
                             // new address. Looked up before the lock: it reads whole files.
                             // @spec VIEW-EXT-011
-                            val copy = if (ExternalAccessFeature.OFFERS_ENABLED && !locked &&
+                            val copy = if (ExternalAccessFeature.OFFERS_ENABLED &&
                                 documentDao.getByUri(uriStr) == null &&
                                 libraryUriForSameDocument(uriStr) == null
                             ) {
@@ -286,18 +291,15 @@ class PdfViewerViewModel @Inject constructor(
                                         if (libraryUri != null) documentDao.markOpened(libraryUri, now)
                                         recordExternalOpen(parsedUri, uriStr, now, locked)
                                         if (copy != null && lentCopy) externalDocuments.handOver(copy, uriStr)
-                                    } else if (locked) {
-                                        // Reopening it there would ask for the
-                                        // password a second time.
-                                        documentDao.markOpened(target, now)
-                                        externalDocuments.forget(uriStr)
                                     } else {
                                         // The page this address opened on must not replace
                                         // the one the copy offers to resume.
                                         if (openedUri.value == uriStr) savePageJob?.cancel()
                                         externalDocuments.handOver(uriStr, target)
                                         externalDocuments.markOpened(target, now)
-                                        redirectToCopy(uriStr, target)
+                                        // Reopening it there would ask for the password
+                                        // a second time.
+                                        if (!locked) redirectToCopy(uriStr, target)
                                     }
                                 }
                             }
@@ -490,6 +492,9 @@ class PdfViewerViewModel @Inject constructor(
         /** A library folder covers the document — the folder pass owns it. */
         val coveredByLibrary: Boolean,
         val offer: ExternalAccessOffer,
+        /** The card that offers to save this PDF, shown on its first opening only. */
+        // @spec VIEW-EXT-013
+        val introduceSaving: Boolean = false,
     )
 
     private val _externalAccess = MutableStateFlow<ExternalAccessUi?>(null)
@@ -607,10 +612,13 @@ class PdfViewerViewModel @Inject constructor(
             )
             presentedOffer(decided, locked)
         }
+        // @spec VIEW-EXT-013
+        val introduceSaving = ExternalAccessFeature.OFFERS_ENABLED && persisted && !covered && !dismissed
+        if (introduceSaving || offer != ExternalAccessOffer.NONE) externalOpenDao.setOfferDismissed(uriStr)
         // Evaluated once per open; guarded so a superseding document swap's
         // banner never shows the outgoing document's offer.
         if (openedUri.value == uriStr) {
-            _externalAccess.value = ExternalAccessUi(uriStr, displayName, persisted, covered, offer)
+            _externalAccess.value = ExternalAccessUi(uriStr, displayName, persisted, covered, offer, introduceSaving)
         }
     }
 
@@ -619,40 +627,64 @@ class PdfViewerViewModel @Inject constructor(
     // @spec LIB-EXT-005, VIEW-EXT-004
     fun dismissExternalOffer() {
         val ui = _externalAccess.value ?: return
-        _externalAccess.value = ui.copy(offer = ExternalAccessOffer.NONE)
+        _externalAccess.value = ui.copy(offer = ExternalAccessOffer.NONE, introduceSaving = false)
         appScope.launch {
             runCatching { externalOpenDao.setOfferDismissed(ui.docUri) }
         }
     }
 
-    /**
-     * A library folder was just added from an access offer (ADD_FOLDER or the
-     * Lumen-pdfs flow's final step): when the new grant covers the current
-     * external document, any ephemeral doc-form index row is DROPPED — the
-     * enqueued folder pass indexes the file under its tree-form URI, and a
-     * promoted doc-form row would live forever as a folderless duplicate no
-     * cleanup path can reach (bookmarks and reading positions are URI-keyed
-     * outside documents and survive the drop). Adding an unrelated folder
-     * changes nothing — the document's access is still transient and the
-     * offer stands.
-     */
-    // @spec LIB-EXT-003, VIEW-EXT-005
-    fun onExternalFolderAdded() {
-        val ui = _externalAccess.value ?: return
+    /** The PDFs that are being saved; the viewer can go to another one meanwhile. */
+    private val _saving = MutableStateFlow<Set<String>>(emptySet())
+    val saving: StateFlow<Set<String>> = _saving.asStateFlow()
+
+    /** The screen must explain, then open Android's folder screen. */
+    private val _askForSaveFolder = MutableStateFlow(false)
+    val askForSaveFolder: StateFlow<Boolean> = _askForSaveFolder.asStateFlow()
+
+    fun saveFolderAsked() { _askForSaveFolder.value = false }
+
+    /** Saves the PDF from another app at [source] into the library, and goes on reading the
+     *  copy. [picked] is the folder the user has just allowed. */
+    // appScope: leaving the viewer must not leave half a file behind.
+    // @spec LIB-SAVE-001, VIEW-EXT-013
+    fun saveToLumenPdfs(source: String, filename: String, picked: Uri? = null) {
+        if (source in _saving.value) return
+        _saving.update { it + source }
         appScope.launch {
-            runCatching {
-                val covered = safRepository.anyLiveLibraryTreeCovers(ui.docUri)
-                if (covered) {
-                    documentDao.getByUri(ui.docUri)?.let { doc ->
-                        if (doc.ephemeralExpiresAt != null) documentDao.delete(doc.id)
+            val result = try {
+                saveToLumenPdfsUseCase(Uri.parse(source), filename, picked)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                SaveToLumenPdfsUseCase.Result.Failed
+            } finally {
+                _saving.update { it - source }
+            }
+            val message = when (result) {
+                is SaveToLumenPdfsUseCase.Result.Saved ->
+                    if (result.wasThere) "This PDF is already in Lumen-pdfs" else "Saved in Download/Lumen-pdfs"
+                SaveToLumenPdfsUseCase.Result.WrongFolder ->
+                    "That's a different folder. Tap Save again and choose Lumen-pdfs."
+                SaveToLumenPdfsUseCase.Result.Failed ->
+                    "Couldn't save this PDF. Check your free space or open it again."
+                SaveToLumenPdfsUseCase.Result.NeedsFolder -> null
+            }
+            // A toast: the viewer goes to the copy, which would take a snackbar away with it.
+            withContext(Dispatchers.Main) {
+                if (message != null) Toast.makeText(getApplication(), message, Toast.LENGTH_LONG).show()
+            }
+            if (openedUri.value != source) return@launch
+            when (result) {
+                SaveToLumenPdfsUseCase.Result.NeedsFolder -> _askForSaveFolder.value = true
+                is SaveToLumenPdfsUseCase.Result.Saved -> {
+                    _externalAccess.update {
+                        if (it?.docUri != source) it
+                        else it.copy(coveredByLibrary = true, offer = ExternalAccessOffer.NONE, introduceSaving = false)
                     }
+                    // Reopening the copy would ask for the password again.
+                    if (lastOpenedPassword.isNullOrEmpty()) redirectToCopy(source, result.uri)
                 }
-                if (openedUri.value == ui.docUri) {
-                    _externalAccess.value = ui.copy(
-                        coveredByLibrary = covered,
-                        offer = if (covered) ExternalAccessOffer.NONE else ui.offer,
-                    )
-                }
+                else -> Unit
             }
         }
     }
@@ -1151,7 +1183,7 @@ class PdfViewerViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
     fun toggleScrollMode() {
-        viewModelScope.launch {
+        appScope.launch {
             safRepository.setViewerScrollHorizontal(!scrollHorizontal.value)
         }
     }
@@ -1178,11 +1210,16 @@ class PdfViewerViewModel @Inject constructor(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    /** Where the file of [uri] is now: a password PDF that was saved or found in the library
+     *  stays open at its old address, which Lumen may no longer read. */
+    // @spec LIB-EXT-025
+    fun addressNow(uri: String): String = externalDocuments.movedTo.value[uri] ?: uri
+
     /** Runs [write] with the address that the user data of [uri] belongs to now, under the
      *  lock that is held while it moves. */
     // @spec LIB-EXT-025
     private suspend fun writeUserData(uri: String, write: suspend (String) -> Unit) =
-        externalRecordMutex.withLock { write(externalDocuments.movedTo.value[uri] ?: uri) }
+        externalRecordMutex.withLock { write(addressNow(uri)) }
 
     /** Toggle a bookmark on [page]: adds when absent, removes when present. On the
      *  application scope, because a redirect may be about to close this viewer. */
@@ -1206,13 +1243,13 @@ class PdfViewerViewModel @Inject constructor(
     }
 
     fun setBookmarkNote(id: Long, note: String) {
-        viewModelScope.launch(Dispatchers.IO) {
+        appScope.launch {
             bookmarkDao.updateNote(id, note.trim().ifBlank { null })
         }
     }
 
     fun deleteBookmark(id: Long) {
-        viewModelScope.launch(Dispatchers.IO) { bookmarkDao.deleteById(id) }
+        appScope.launch { bookmarkDao.deleteById(id) }
     }
 
     // ── Reading progress ──────────────────────────────────────────────────────
@@ -1277,7 +1314,7 @@ internal fun openFailure(cause: Throwable?): PdfViewerViewModel.DocumentState.Fa
         cause is OutOfMemoryError || says("Failed to allocate", "OutOfMemory", "OOM") ->
             OOM_MESSAGE to true
         cause is SecurityException || says("permission") ->
-            "Permission denied.\nGo to Library, remove this folder, and re-add it to restore access." to false
+            "Lumen can't read this PDF now.\nAdd its folder again in Settings › Data. You don't need to remove it first." to false
         cause is FileNotFoundException || says("FileNotFound", "No such file") ->
             "File not found.\nThis PDF may have been moved or deleted." to true
         // A pipe instead of a real file: some apps stream what they share.

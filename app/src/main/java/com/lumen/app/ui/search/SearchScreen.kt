@@ -8,9 +8,9 @@ import android.provider.DocumentsContract
 import android.content.Intent
 import android.os.Build
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -123,12 +123,12 @@ import com.lumen.app.ui.common.continueReadingLabel
 import com.lumen.app.ui.common.folderDisplayName
 import com.lumen.app.ui.common.lastPageFor
 import com.lumen.app.ui.common.quantity
-import com.lumen.app.ui.icons.LumenBrandIcon
 import com.lumen.app.ui.library.LibraryDocumentSheetHost
 import com.lumen.app.ui.library.LibraryViewModel
 import com.lumen.app.ui.library.NothingIndexedState
 import com.lumen.app.ui.library.savedPageOf
 import com.lumen.app.ui.theme.AmberAccent
+import kotlinx.coroutines.Dispatchers
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -137,6 +137,7 @@ fun SearchScreen(
     libraryViewModel: LibraryViewModel = hiltViewModel(),
     onResultClick: (uri: String, page: Int, filename: String, keyword: String, occurrence: Int) -> Unit = { _, _, _, _, _ -> },
     onOpenLibrary: () -> Unit = {},
+    onAddFolder: () -> Unit = onOpenLibrary,
     // The merged Documents screen appends the library body to the idle home and
     // suppresses the "Nothing indexed" prompt (its library empty state covers it).
     // @spec NAV-006
@@ -153,7 +154,9 @@ fun SearchScreen(
             onOpenDocument = { uri, filename, page -> onResultClick(uri, page, filename, "", 0) },
         )
     }
-    val query by viewModel.query.collectAsState()
+    // At once, not with the next frame: a field that gets its text back late drops letters.
+    // @spec SEARCH-UI-024
+    val query by viewModel.query.collectAsState(Dispatchers.Main.immediate)
     val customTitles by viewModel.customTitles.collectAsState()
     val results by viewModel.results.collectAsState()
     val isSearching by viewModel.isSearching.collectAsState()
@@ -170,6 +173,15 @@ fun SearchScreen(
 
     var isSearchFieldFocused by remember { mutableStateOf(false) }
     var showFilterSheet by remember { mutableStateOf(false) }
+    var showStatus by rememberSaveable { mutableStateOf(false) }
+    if (showStatus) {
+        IndexStatusSheet(
+            viewModel = libraryViewModel,
+            isIndexing = isIndexing,
+            onAddFolder = onAddFolder,
+            onDismiss = { showStatus = false },
+        )
+    }
 
     // Keep-access from an expired external recents row: single-file
     // ACTION_OPEN_DOCUMENT re-pick pre-aimed at the document's containing
@@ -262,6 +274,14 @@ fun SearchScreen(
         (if (filters.sortOrder != SortOrder.RELEVANCE) 1 else 0) +
         (if (filters.indexedWithin != IndexedWithin.ANY_TIME) 1 else 0)
 
+    // Back leaves the search first, then the screen.
+    // @spec SEARCH-UI-019
+    val focusManager = LocalFocusManager.current
+    BackHandler(enabled = query.isNotEmpty() || showHistory) {
+        viewModel.query.value = ""
+        focusManager.clearFocus()
+    }
+
     if (showFilterSheet) {
         SearchFilterSheet(
             filters = filters,
@@ -283,11 +303,13 @@ fun SearchScreen(
             query = query,
             indexedCount = indexedCount,
             activeFilterCount = activeFilterCount,
+            isIndexing = isIndexing,
             focusRequester = searchFieldFocusRequester,
             onQueryChange = { viewModel.query.value = it },
             onClearQuery = { viewModel.query.value = "" },
             onFocusChange = { isSearchFieldFocused = it },
             onFilterClick = { showFilterSheet = true },
+            onLogoClick = { showStatus = true },
         )
 
         ActiveFiltersRow(
@@ -377,6 +399,7 @@ fun SearchScreen(
                 results.isEmpty() -> NoResultsState(
                     query = query,
                     hasActiveFilters = activeFilterCount > 0,
+                    isIndexing = isIndexing,
                     onOpenLibrary = onOpenLibrary,
                     onClearQuery = { viewModel.query.value = "" },
                     onClearFilters = { viewModel.filters.value = SearchFilters() },
@@ -412,18 +435,20 @@ private fun SearchHeader(
     query: String,
     indexedCount: Int?,
     activeFilterCount: Int,
+    isIndexing: Boolean,
     focusRequester: FocusRequester,
     onQueryChange: (String) -> Unit,
     onClearQuery: () -> Unit,
     onFocusChange: (Boolean) -> Unit,
     onFilterClick: () -> Unit,
+    onLogoClick: () -> Unit,
 ) {
     val focusManager = LocalFocusManager.current
     Column(modifier = Modifier.background(MaterialTheme.colorScheme.background)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .padding(start = 16.dp, end = 9.dp, top = 7.dp, bottom = 7.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -433,11 +458,7 @@ private fun SearchHeader(
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onBackground,
             )
-            LumenBrandIcon(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(RoundedCornerShape(9.dp))
-            )
+            StatusLogo(isIndexing = isIndexing, onClick = onLogoClick)
         }
 
         Row(
@@ -532,8 +553,9 @@ private fun SearchHeader(
 
         // Steady-state copy in the interface font: "ready", never an implied
         // activity; the privacy promise in plain words, never "offline".
-        // @spec SEARCH-UI-001, SEARCH-UI-002
-        if (indexedCount != null && indexedCount > 0) {
+        // Makes room for the results while there is a search.
+        // @spec SEARCH-UI-001, SEARCH-UI-002, SEARCH-UI-020
+        if (indexedCount != null && indexedCount > 0 && query.isBlank()) {
             Text(
                 text = "${quantity(indexedCount, "PDF")} ready · everything stays on this device",
                 style = MaterialTheme.typography.bodySmall,
@@ -694,7 +716,8 @@ private fun ResultList(
     onResultClick: (SearchResult) -> Unit,
     onResultDetails: (SearchResult) -> Unit = {},
 ) {
-    val label = if (results.size == 1) "1 result" else "${results.size} results"
+    // @spec SEARCH-UI-021
+    val label = if (isTruncated) "First ${results.size} results" else quantity(results.size, "result")
     // List<Long> rather than Set: autoSaver can round-trip it through the Bundle.
     var expandedDocIds by rememberSaveable { mutableStateOf(listOf<Long>()) }
     val entries = remember(results, expandedDocIds) {
@@ -1104,6 +1127,18 @@ fun ResultRow(
                         )
                     }
 
+                    // The file may be called something else than the title above.
+                    // @spec SEARCH-UI-022
+                    if (result.displayTitle != result.filename) {
+                        Text(
+                            text = result.filename,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.MiddleEllipsis,
+                        )
+                    }
+
                     Spacer(Modifier.height(4.dp))
 
                     Text(
@@ -1184,7 +1219,7 @@ private fun SnippetContextMenu(
         onDismissRequest = onDismiss,
     ) {
         DropdownMenuItem(
-            text = { Text("Open at page ${result.pageNumber + 1}") },
+            text = { Text(if (result.isFilenameMatch) "Open" else "Open at page ${result.pageNumber + 1}") },
             leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null, modifier = Modifier.size(18.dp)) },
             onClick = {
                 onDismiss()
@@ -1203,6 +1238,9 @@ private fun SnippetContextMenu(
                 },
             )
         }
+        // A file name match has no text of the PDF to copy.
+        // @spec SEARCH-UI-022
+        if (result.isFilenameMatch) return@DropdownMenu
         DropdownMenuItem(
             text = { Text("Copy snippet") },
             leadingIcon = { Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(18.dp)) },
@@ -1423,7 +1461,7 @@ private fun ActiveFiltersRow(
 private fun SearchEmptyState(
     indexedCount: Int?,
     recentSearches: List<String>,
-    recentDocuments: List<RecentDocument>,
+    recentDocuments: List<RecentDocument>?,
     expiredKeepFile: Map<String, Boolean>,
     onSelectRecentSearch: (String) -> Unit,
     onOpenRecent: (uri: String, filename: String, page: Int) -> Unit,
@@ -1440,9 +1478,9 @@ private fun SearchEmptyState(
     onIndexNow: () -> Unit = {},
     extraContent: (LazyListScope.() -> Unit)? = null,
 ) {
-    // Count not loaded yet — render nothing rather than flashing the
-    // "Nothing indexed" prompt at a user whose library is full.
-    if (indexedCount == null) {
+    // Not loaded yet — render nothing rather than flashing a message at a user
+    // whose library is full.
+    if (indexedCount == null || recentDocuments == null) {
         Box(modifier = Modifier.fillMaxSize())
         return
     }
@@ -1498,8 +1536,9 @@ private fun SearchEmptyState(
                 Text(
                     // @spec SEARCH-UI-003
                     "Recent searches",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onBackground,
                     modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 8.dp),
                 )
             }
@@ -1536,8 +1575,9 @@ private fun SearchEmptyState(
                 Text(
                     // @spec SEARCH-UI-004, SEARCH-UI-005
                     "Recently opened",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onBackground,
                     modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 8.dp),
                 )
             }
@@ -1580,9 +1620,42 @@ private fun SearchEmptyState(
             }
         }
 
+        // @spec SEARCH-UI-023
+        if (recentDocuments.isEmpty() && extraContent == null) {
+            item(key = "nothing-opened") { NothingOpenedState(onOpenLibrary) }
+        }
+
         // Merged Documents screen: the library body continues the idle surface.
         // @spec NAV-006
         extraContent?.invoke(this)
+    }
+}
+
+/** The Search page before the first PDF has been opened. */
+// @spec SEARCH-UI-023
+@Composable
+private fun NothingOpenedState(onOpenLibrary: () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 56.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier.size(72.dp).background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(22.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Default.Search, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(26.dp))
+        }
+        Spacer(Modifier.height(16.dp))
+        Text("Search inside your PDFs", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "Type a word and Lumen shows the page it's on. PDFs you open will appear here.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(16.dp))
+        OutlinedButton(onClick = onOpenLibrary) { Text("Browse library") }
     }
 }
 
@@ -1618,6 +1691,7 @@ private fun RecentDocumentRow(
                 // @spec SEARCH-UI-006
                 text = displayTitle,
                 style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1714,6 +1788,7 @@ internal fun ExternalRecentRow(
                 Text(
                     text = displayName,
                     style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
                     color = if (expired) {
                         MaterialTheme.colorScheme.onSurfaceVariant
                     } else {
@@ -1775,6 +1850,7 @@ private fun SearchErrorState() {
 private fun NoResultsState(
     query: String,
     hasActiveFilters: Boolean,
+    isIndexing: Boolean,
     onOpenLibrary: () -> Unit,
     onClearQuery: () -> Unit,
     onClearFilters: () -> Unit,
@@ -1799,7 +1875,8 @@ private fun NoResultsState(
         Text(
             // @spec SEARCH-UI-018
             "Lumen looks for pages containing every word. Try fewer words, or use \"quotes\" for an exact phrase. " +
-                "Also check that the folder is indexed.",
+                if (isIndexing) "Lumen is still reading your PDFs. New results appear by themselves."
+                else "Also check that the folder is indexed.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,

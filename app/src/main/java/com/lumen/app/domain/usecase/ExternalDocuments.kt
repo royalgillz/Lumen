@@ -188,6 +188,28 @@ class ExternalDocuments @Inject constructor(
         }
     }
 
+    /** The user saved [from] as [copy], a file in the library folder [treeUri]: the text Lumen
+     *  read, and everything the user attached, belongs to the copy from now on. */
+    // @spec LIB-SAVE-002
+    suspend fun becomes(from: String, copy: PdfFile, treeUri: String) = ExternalOpensGate.mutex.withLock {
+        val to = copy.uri.toString()
+        workManager.cancelUniqueWork("index_external_$from")
+        documentDao.moveToLibrary(from, to, treeUri, copy.filename, copy.lastModified, copy.sizeBytes, System.currentTimeMillis())
+        // Without text of the same file, the next folder pass reads it.
+        documentDao.addMissing(
+            listOf(
+                DocumentEntity(
+                    uri = to,
+                    filename = copy.filename,
+                    treeUri = treeUri,
+                    lastModified = copy.lastModified,
+                    sizeBytes = copy.sizeBytes,
+                )
+            )
+        )
+        handOver(from, to)
+    }
+
     private suspend fun lastOpened(uri: String): Long = maxOf(
         documentDao.getByUri(uri)?.lastOpenedAt ?: 0L,
         externalOpenDao.getByUri(uri)?.lastOpenedAt ?: 0L,
@@ -211,7 +233,7 @@ class ExternalDocuments @Inject constructor(
         }
     }
 
-    /** A searchable document with exactly the contents of [uri]. Reads whole files, so
+    /** A document Lumen has with exactly the contents of [uri]. Reads whole files, so
      *  never call it while holding the gate. */
     // @spec VIEW-EXT-011
     suspend fun searchableCopyOf(uri: Uri): String? = withContext(Dispatchers.IO) {

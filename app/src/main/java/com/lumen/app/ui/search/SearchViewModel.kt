@@ -62,6 +62,7 @@ import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
+import java.io.IOException
 
 @HiltViewModel
 class SearchViewModel @Inject constructor(
@@ -120,13 +121,14 @@ class SearchViewModel @Inject constructor(
     // Recently OPENED documents, surfaced on the Search home screen — user
     // recency, not indexer recency; status-blind by design. Library opens and
     // PDFs from other apps with lasting access merge into one recency-ordered
-    // list of 8.
+    // list of 8. Null until it has loaded.
     // @spec SEARCH-UI-004
-    val recentDocuments: StateFlow<List<RecentDocument>> = combine(
+    val recentDocuments: StateFlow<List<RecentDocument>?> = combine(
         documentDao.observeRecentlyOpened(8),
         externalOpenDao.observeRecent(8),
     ) { library, external -> mergeRecents(library, external) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+        .map<List<RecentDocument>, List<RecentDocument>?> { it }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     /**
      * docUri → "the keep-file re-pick applies" for the expired (access-lost)
@@ -139,7 +141,7 @@ class SearchViewModel @Inject constructor(
      */
     // @spec SEARCH-UI-012
     val expiredKeepFile: StateFlow<Map<String, Boolean>> =
-        combine(recentDocuments, safRepository.folderUris) { rows, _ -> rows }
+        combine(recentDocuments, safRepository.folderUris) { rows, _ -> rows.orEmpty() }
             .map { rows ->
                 rows.filterIsInstance<RecentDocument.External>()
                     .filter { it.accessLost }
@@ -350,8 +352,12 @@ class SearchViewModel @Inject constructor(
         filters
             .drop(1)
             .onEach { f ->
-                safRepository.saveFilterOcrOnly(f.ocrOnly)
-                safRepository.saveFilterSortOrder(f.sortOrder.name)
+                try {
+                    safRepository.saveFilterOcrOnly(f.ocrOnly)
+                    safRepository.saveFilterSortOrder(f.sortOrder.name)
+                } catch (_: IOException) {
+                    // A full disk: the filter applies, it is just not remembered.
+                }
             }
             .launchIn(viewModelScope)
     }
@@ -399,15 +405,15 @@ class SearchViewModel @Inject constructor(
     }
 
     fun onResultSelected(q: String) {
-        viewModelScope.launch { safRepository.addToSearchHistory(q.trim()) }
+        appScope.launch { safRepository.addToSearchHistory(q.trim()) }
     }
 
     fun removeHistoryItem(q: String) {
-        viewModelScope.launch { safRepository.removeFromSearchHistory(q) }
+        appScope.launch { safRepository.removeFromSearchHistory(q) }
     }
 
     fun clearHistory() {
-        viewModelScope.launch { safRepository.clearSearchHistory() }
+        appScope.launch { safRepository.clearSearchHistory() }
     }
 
     private sealed class SearchOutcome {

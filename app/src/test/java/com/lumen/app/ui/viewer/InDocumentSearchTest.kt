@@ -21,6 +21,7 @@ import com.lumen.app.domain.usecase.ExternalDocuments
 import com.lumen.app.domain.usecase.IndexExternalDocumentUseCase
 import com.lumen.app.domain.usecase.IndexLibraryUseCase
 import com.lumen.app.domain.usecase.KeepExternalAccessUseCase
+import com.lumen.app.domain.usecase.SaveToLumenPdfsUseCase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -64,6 +65,8 @@ class InDocumentSearchTest {
         val work = WorkManager.getInstance(app)
         val indexExternal = IndexExternalDocumentUseCase(work, db.documentDao())
         val external = ExternalDocuments(app, db.documentDao(), db.externalOpenDao(), saf, work)
+        val library = LibraryRepository(saf, db.documentDao())
+        val indexLibrary = IndexLibraryUseCase(library, work)
         viewModel = PdfViewerViewModel(
             app,
             PdfHighlighter(app),
@@ -76,10 +79,10 @@ class InDocumentSearchTest {
             db.bookmarkDao(),
             indexExternal,
             KeepExternalAccessUseCase(
-                app, db, db.externalOpenDao(), db.documentDao(), saf, indexExternal, external,
-                IndexLibraryUseCase(LibraryRepository(saf, db.documentDao()), work),
+                app, db, db.externalOpenDao(), db.documentDao(), saf, indexExternal, external, indexLibrary,
             ),
             external,
+            SaveToLumenPdfsUseCase(app, saf, library, external, db.renameDao(), indexLibrary),
             appScope,
         )
         runBlocking {

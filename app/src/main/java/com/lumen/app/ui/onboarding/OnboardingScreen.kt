@@ -342,7 +342,7 @@ private fun PageContent(
         ) {
             val detail = when (currentPage) {
                 0 -> "Verified by Android OS permissions. This app cannot make network calls."
-                1 -> "Use the button below to grant folder access with SAF."
+                1 -> "Choose the folder where you keep your PDFs."
                 else -> "Indexing runs in background and search is available right away."
             }
             Text(

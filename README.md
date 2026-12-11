@@ -24,7 +24,7 @@ Lumen has **no INTERNET permission**. The Android OS physically prevents it from
 
 Your PDFs stay on your device. The search index stays on your device. Everything stays on your device.
 
-Verify this yourself in **Settings → Privacy Audit** inside the app.
+Verify this yourself in **Settings → Privacy details** inside the app.
 
 ---
 
@@ -35,9 +35,9 @@ Verify this yourself in **Settings → Privacy Audit** inside the app.
 - OCR support for scanned (image-based) PDFs via on-device ML Kit
 - In-viewer search with match navigation
 - Reading progress — resumes where you left off per document
-- Night mode and brightness control for the PDF viewer
+- Brightness control in the PDF viewer
 - Library management — add folders, track indexing status, see per-document errors
-- Privacy Audit screen — inspect every permission and confirm zero network access
+- Privacy details in Settings — what Lumen can and cannot do, in four plain statements
 - Light and dark theme (Material 3)
 - Works on Android 8.0+ (API 26)
 
@@ -81,7 +81,7 @@ Requires Android Studio Ladybug (2024.2) or newer.
 ./gradlew lint
 ```
 
-Minimum SDK: API 26 (Android 8.0). Target SDK: API 35.
+Minimum SDK: API 26 (Android 8.0). Target SDK: API 36.
 
 ---
 
@@ -104,7 +104,7 @@ app/src/main/java/com/lumen/app/
     ├── navigation/   — LumenNavGraph
     ├── search/       — SearchScreen, SearchViewModel
     ├── library/      — LibraryScreen, LibraryViewModel
-    ├── settings/     — SettingsScreen, PrivacyAuditScreen
+    ├── settings/     — SettingsScreen, SettingsViewModel
     ├── viewer/       — PdfViewerScreen, PdfViewerViewModel
     └── onboarding/   — OnboardingScreen, OnboardingViewModel
 ```
@@ -125,6 +125,7 @@ FOREGROUND_SERVICE       — background indexing notification
 FOREGROUND_SERVICE_DATA_SYNC
 RECEIVE_BOOT_COMPLETED   — reschedule indexing after reboot
 WAKE_LOCK                — keep CPU awake during indexing
+POST_NOTIFICATIONS       — show indexing progress (Android 13+)
 
 INTERNET                 — intentionally absent
 MANAGE_EXTERNAL_STORAGE  — intentionally absent

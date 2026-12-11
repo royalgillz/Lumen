@@ -41,6 +41,7 @@ class SafRepository @Inject constructor(
         private val KEY_DEBUG_SCORER_VARIANT = stringPreferencesKey("debug_scorer_variant")
         private val KEY_EVAL_SET_URI = stringPreferencesKey("eval_set_uri")
         private val KEY_LIBRARY_SORT_ORDER = stringPreferencesKey("library_sort_order")
+        private val KEY_LIBRARY_GRID = booleanPreferencesKey("library_grid")
         private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         private val KEY_NAV_LAYOUT = stringPreferencesKey("nav_layout")
         private val KEY_LAST_AUTO_RESCAN_AT = longPreferencesKey("last_auto_rescan_at")
@@ -78,6 +79,16 @@ class SafRepository @Inject constructor(
     // (Android persists only grants currently held).
     // @spec LIB-REN-005
     suspend fun addFolder(treeUri: Uri) {
+        takeTree(treeUri)
+        dataStore.edit { prefs ->
+            val current = prefs[KEY_FOLDER_URIS].orEmpty().toMutableSet()
+            current.add(treeUri.toString())
+            prefs[KEY_FOLDER_URIS] = current
+        }
+    }
+
+    /** Keeps the access Android has just granted, without making it a library folder. */
+    fun takeTree(treeUri: Uri) {
         val readWrite = Intent.FLAG_GRANT_READ_URI_PERMISSION or
             Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         try {
@@ -90,15 +101,28 @@ class SafRepository @Inject constructor(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION
             )
         }
-        dataStore.edit { prefs ->
-            val current = prefs[KEY_FOLDER_URIS].orEmpty().toMutableSet()
-            current.add(treeUri.toString())
-            prefs[KEY_FOLDER_URIS] = current
-        }
     }
 
     // @spec LIB-REN-005
     suspend fun removeFolder(treeUri: Uri) {
+        releaseTree(treeUri)
+        dataStore.edit { prefs ->
+            val current = prefs[KEY_FOLDER_URIS].orEmpty().toMutableSet()
+            current.remove(treeUri.toString())
+            prefs[KEY_FOLDER_URIS] = current
+        }
+        // Saving can have kept write access to a folder inside a read-only one, which no list shows.
+        // @spec LIB-SAVE-004
+        val left = folderUris.first()
+        context.contentResolver.persistedUriPermissions.map { it.uri }
+            .filter { tree ->
+                libraryTreeCoversTree(treeUri.toString(), tree.toString()) && tree !in left &&
+                    left.none { libraryTreeCoversTree(it.toString(), tree.toString()) }
+            }
+            .forEach { releaseTree(it) }
+    }
+
+    private fun releaseTree(treeUri: Uri) {
         try {
             context.contentResolver.releasePersistableUriPermission(
                 treeUri,
@@ -111,11 +135,6 @@ class SafRepository @Inject constructor(
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
             } catch (_: SecurityException) {}
-        }
-        dataStore.edit { prefs ->
-            val current = prefs[KEY_FOLDER_URIS].orEmpty().toMutableSet()
-            current.remove(treeUri.toString())
-            prefs[KEY_FOLDER_URIS] = current
         }
     }
 
@@ -352,6 +371,13 @@ class SafRepository @Inject constructor(
 
     suspend fun saveLibrarySortOrder(order: String) {
         dataStore.edit { it[KEY_LIBRARY_SORT_ORDER] = order }
+    }
+
+    // @spec LIB-GRID-001
+    val libraryGrid: Flow<Boolean> = dataStore.data.map { it[KEY_LIBRARY_GRID] ?: true }
+
+    suspend fun saveLibraryGrid(grid: Boolean) {
+        dataStore.edit { it[KEY_LIBRARY_GRID] = grid }
     }
 
     // ── Appearance ────────────────────────────────────────────────────────────

@@ -252,6 +252,9 @@ class PdfDocumentView @JvmOverloads constructor(
         gestureDetector = GestureDetector(context, GestureListener())
         isFocusable = true
         isFocusableInTouchMode = true
+        // Android tints a focused view grey after a key press, here the pages themselves.
+        // @spec VIEW-RENDER-009
+        defaultFocusHighlightEnabled = false
     }
 
     fun setListener(l: Listener?) {

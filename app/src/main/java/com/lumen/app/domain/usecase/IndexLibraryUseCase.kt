@@ -12,14 +12,19 @@ class IndexLibraryUseCase @Inject constructor(
     private val libraryRepository: LibraryRepository,
     private val workManager: WorkManager,
 ) {
-    suspend operator fun invoke() {
+    /** [policy] REPLACE also restarts a pass that waits for its next try. */
+    suspend operator fun invoke(policy: ExistingWorkPolicy = ExistingWorkPolicy.KEEP) {
         libraryRepository.dropRemovedFolders()
         libraryRepository.folders.first().forEach { uri ->
-            workManager.enqueueUniqueWork(
-                "index_$uri",
-                ExistingWorkPolicy.KEEP,
-                IndexWorker.buildRequest(uri),
-            )
+            val name = "index_$uri"
+            // An ordinary pass in its place would lose a re-index that waits.
+            // @spec LIB-IDX-010
+            val redo = if (policy != ExistingWorkPolicy.REPLACE) emptyList() else {
+                workManager.getWorkInfosForUniqueWorkFlow(name).first()
+                    .filterNot { it.state.isFinished }.mapNotNull { IndexWorker.sameRedo(uri, it.tags) }
+            }
+            workManager.enqueueUniqueWork(name, policy, redo.firstOrNull() ?: IndexWorker.buildRequest(uri))
+            redo.drop(1).forEach { workManager.enqueueUniqueWork(name, ExistingWorkPolicy.APPEND_OR_REPLACE, it) }
         }
     }
 

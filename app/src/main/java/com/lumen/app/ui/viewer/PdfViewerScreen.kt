@@ -2,14 +2,11 @@ package com.lumen.app.ui.viewer
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
-import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
-import android.provider.OpenableColumns
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -29,6 +26,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.Arrangement
@@ -44,8 +42,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
@@ -57,6 +57,7 @@ import androidx.compose.material.icons.filled.BrightnessHigh
 import androidx.compose.material.icons.filled.BrightnessLow
 import androidx.compose.material.icons.filled.BrightnessMedium
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -133,6 +134,7 @@ import com.lumen.app.data.db.entity.BookmarkEntity
 import com.lumen.app.data.fs.ExternalAccessOffer
 import com.lumen.app.data.fs.ExternalAccessPickerTargets
 import com.lumen.app.data.fs.LumenPdfsFolder
+import com.lumen.app.data.fs.savePdfCopy
 import com.lumen.app.data.pdf.PdfHighlighter
 import com.lumen.app.domain.usecase.KeepExternalAccessUseCase
 import com.lumen.app.ui.common.quantity
@@ -141,7 +143,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.FileOutputStream
 import kotlin.math.roundToInt
 
 // A PDF chosen again from the error screen may turn out to be password-protected.
@@ -264,8 +265,9 @@ fun PdfViewerScreen(
     var showBrightnessSlider by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showBookmarksSheet by remember { mutableStateOf(false) }
-    var noteDialogBookmarkId by remember { mutableStateOf<Long?>(null) }
-    var noteDialogText by remember { mutableStateOf("") }
+    var noteDialogBookmarkId by rememberSaveable(uri) { mutableStateOf<Long?>(null) }
+    var noteDialogText by rememberSaveable(uri) { mutableStateOf("") }
+    var deleteAskId by rememberSaveable(uri) { mutableStateOf<Long?>(null) }
     // Seed from the system brightness so opening the slider doesn't jump the
     // screen to an arbitrary 50%; the override only applies once the user drags.
     val systemBrightness = remember {
@@ -326,7 +328,7 @@ fun PdfViewerScreen(
         if (dest != null) {
             scope.launch {
                 val saved = withContext(Dispatchers.IO) {
-                    savePdfCopy(context.contentResolver, Uri.parse(uri), dest)
+                    savePdfCopy(context.contentResolver, Uri.parse(viewModel.addressNow(uri)), dest)
                 }
                 snackbarHostState.showSnackbar(if (saved) "Copy saved" else "Couldn't save copy")
             }
@@ -334,54 +336,30 @@ fun PdfViewerScreen(
     }
 
     // ── External-access offer plumbing ────────────────────────────────────────
-    // The three escape hatches for an external document whose access would
-    // otherwise die with the next VIEW intent. Pickers pre-aim via
+    // Saving copies the PDF into Lumen's library folder; keeping the single file is for a PDF
+    // whose access would otherwise die with the next VIEW intent. Pickers pre-aim via
     // EXTRA_INITIAL_URI targets built from the document id (LIB-EXT-013).
 
-    // "Make this PDF permanent" guided sheet (Downloads root, API 30+ only).
-    var showLumenPdfsSheet by remember(uri) { mutableStateOf(false) }
+    // @spec VIEW-EXT-013
+    val savingUris by viewModel.saving.collectAsState()
+    val saving = uri in savingUris
+    val askForSaveFolder by viewModel.askForSaveFolder.collectAsState()
+    // null = still being created, false = the user has to create it.
+    var saveFolderReady by remember(uri) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(askForSaveFolder) {
+        if (askForSaveFolder) {
+            saveFolderReady = null
+            saveFolderReady = withContext(Dispatchers.IO) {
+                Build.VERSION.SDK_INT >= 29 && LumenPdfsFolder.ensureExists(context)
+            }
+        }
+    }
+    val saveFolderLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { tree -> if (tree != null) viewModel.saveToLumenPdfs(uri, filename, tree) }
     // The reader tapped the page to hide the offer: a zoom brings back only the controls.
     // @spec VIEW-EXT-003
     var offerHidden by remember(uri) { mutableStateOf(false) }
-    // null = creating, true = ready, false = failed.
-    var lumenPdfsFolderReady by remember(uri) { mutableStateOf<Boolean?>(null) }
-
-    // ADD_FOLDER: the standard add-folder flow (persists grants + enqueues the
-    // index pass), then the ViewModel promotes/clears when the grant covers
-    // the current document.
-    // @spec VIEW-EXT-005
-    val addFolderLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree(),
-    ) { tree ->
-        if (tree != null) {
-            scope.launch {
-                val added = libraryViewModel.addFolderAndWait(tree)
-                viewModel.onExternalFolderAdded()
-                snackbarHostState.showSnackbar(
-                    if (added) "Folder added — Lumen is indexing it" else "This folder is already in your library"
-                )
-            }
-        }
-    }
-
-    // Lumen-pdfs flow, step 3: same add-folder flow, picker pre-aimed at
-    // Download/Lumen-pdfs; the enqueued index pass makes the move feel instant.
-    // @spec VIEW-EXT-007
-    val lumenPdfsTreeLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree(),
-    ) { tree ->
-        if (tree != null) {
-            showLumenPdfsSheet = false
-            scope.launch {
-                val added = libraryViewModel.addFolderAndWait(tree)
-                viewModel.onExternalFolderAdded()
-                snackbarHostState.showSnackbar(
-                    if (added) "Lumen-pdfs added — indexing now" else "This folder is already in your library"
-                )
-            }
-        }
-    }
-
     // Single-file re-pick, pre-aimed at the containing folder when one is
     // derivable. The contract is remembered per document URI, and the
     // banner's document URI is captured at LAUNCH time — a document swap while
@@ -471,23 +449,6 @@ fun PdfViewerScreen(
                 )
             }
             else -> Unit
-        }
-    }
-
-    // Lumen-pdfs flow, step 1: ensure Download/Lumen-pdfs exists the moment the
-    // sheet opens. Never moves or copies any PDF — it only creates the empty
-    // destination; the user performs the move in their own file manager.
-    // @spec LIB-EXT-011, VIEW-EXT-007
-    LaunchedEffect(showLumenPdfsSheet) {
-        if (showLumenPdfsSheet && lumenPdfsFolderReady != true) {
-            lumenPdfsFolderReady = null
-            lumenPdfsFolderReady = withContext(Dispatchers.IO) {
-                if (Build.VERSION.SDK_INT >= 30) {
-                    runCatching { LumenPdfsFolder.ensureExists(context) }.getOrDefault(false)
-                } else {
-                    false // flow is never offered below API 30
-                }
-            }
         }
     }
 
@@ -589,7 +550,7 @@ fun PdfViewerScreen(
     // The keep offer shows with the other controls: a tap on the page hides both.
     // @spec VIEW-EXT-003
     val access = externalAccess?.takeIf { it.docUri == uri && isLoaded }
-    val offerVisible = access != null && access.offer != ExternalAccessOffer.NONE &&
+    val offerVisible = access != null && (access.offer != ExternalAccessOffer.NONE || access.introduceSaving) &&
         showControls && !offerHidden && !isViewerSearchActive
 
     // Auto-hide controls after 4.2s — but never while an error, password prompt
@@ -680,7 +641,8 @@ fun PdfViewerScreen(
     }
 
     // Bookmark add/remove feedback. Added offers a jump into the optional note.
-    LaunchedEffect(Unit) {
+    // Per document, like the note dialog it opens.
+    LaunchedEffect(uri) {
         viewModel.bookmarkEvents.collect { event ->
             when (event) {
                 is PdfViewerViewModel.BookmarkEvent.Added -> {
@@ -872,6 +834,25 @@ fun PdfViewerScreen(
         )
     }
 
+    // A note is the reader's own words, so it does not go with one tap.
+    // @spec VIEW-BMK-001
+    deleteAskId?.let { id ->
+        AlertDialog(
+            onDismissRequest = { deleteAskId = null },
+            title = { Text("Delete bookmark?") },
+            text = { Text("Its note will be deleted too.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.deleteBookmark(id)
+                    deleteAskId = null
+                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteAskId = null }) { Text("Cancel") }
+            },
+        )
+    }
+
     val editingBookmarkId = noteDialogBookmarkId
     if (editingBookmarkId != null) {
         AlertDialog(
@@ -904,7 +885,9 @@ fun PdfViewerScreen(
                 showBookmarksSheet = false
                 pdfDocView.value?.jumpToPage(page, animate = true)
             },
-            onDelete = { viewModel.deleteBookmark(it) },
+            onDelete = { bm ->
+                if (bm.note.isNullOrBlank()) viewModel.deleteBookmark(bm.id) else deleteAskId = bm.id
+            },
             onEditNote = { bm ->
                 noteDialogText = bm.note.orEmpty()
                 noteDialogBookmarkId = bm.id
@@ -913,28 +896,18 @@ fun PdfViewerScreen(
         )
     }
 
-    if (showLumenPdfsSheet) {
-        LumenPdfsFlowSheet(
-            filename = filename.ifBlank { "this PDF" },
-            sourceFolder = remember(uri) {
-                com.lumen.app.data.fs.DocumentLocations.folderDisplayPath(uri)
-            },
-            folderReady = lumenPdfsFolderReady,
-            onShowFileLocation = {
-                openFolderForDocument(context, uri) {
-                    scope.launch { snackbarHostState.showSnackbar("No app can open this folder") }
-                }
-            },
-            onAddLumenPdfs = {
+    if (askForSaveFolder) {
+        SaveFolderSheet(
+            folderReady = saveFolderReady,
+            onContinue = {
+                viewModel.saveFolderAsked()
                 runCatching {
-                    lumenPdfsTreeLauncher.launch(
-                        Uri.parse(ExternalAccessPickerTargets.lumenPdfsInitialUri())
-                    )
+                    saveFolderLauncher.launch(Uri.parse(ExternalAccessPickerTargets.lumenPdfsInitialUri()))
                 }.onFailure {
                     scope.launch { snackbarHostState.showSnackbar("Couldn't open the folder picker") }
                 }
             },
-            onDismiss = { showLumenPdfsSheet = false },
+            onDismiss = { viewModel.saveFolderAsked() },
         )
     }
 
@@ -1143,20 +1116,11 @@ fun PdfViewerScreen(
             // persists — the offer never nags.
             // @spec VIEW-EXT-003, VIEW-EXT-004
             if (offerVisible) {
-                ExternalAccessBanner(
-                    offer = access.offer,
-                    onAddFolder = {
-                        runCatching {
-                            addFolderLauncher.launch(
-                                ExternalAccessPickerTargets.containingFolderInitialUri(uri)
-                                    ?.let { Uri.parse(it) }
-                            )
-                        }.onFailure {
-                            scope.launch { snackbarHostState.showSnackbar("Couldn't open the folder picker") }
-                        }
-                    },
-                    onKeepFile = chooseFile,
-                    onMakePermanent = { showLumenPdfsSheet = true },
+                ExternalPdfCard(
+                    searchable = access.offer == ExternalAccessOffer.NONE,
+                    saving = saving,
+                    onSave = { viewModel.saveToLumenPdfs(uri, filename) },
+                    onChooseFile = chooseFile,
                     onDismiss = { viewModel.dismissExternalOffer() },
                     modifier = Modifier.align(Alignment.TopCenter),
                 )
@@ -1223,9 +1187,11 @@ fun PdfViewerScreen(
                                 )
                             }
                         }
-                        val currentPageBookmarked = bookmarks.any { it.pageNumber == displayPage.intValue }
+                        val pageBookmark = bookmarks.firstOrNull { it.pageNumber == displayPage.intValue }
+                        val currentPageBookmarked = pageBookmark != null
                         IconButton(onClick = {
-                            viewModel.toggleBookmark(displayPage.intValue)
+                            if (pageBookmark?.note.isNullOrBlank()) viewModel.toggleBookmark(displayPage.intValue)
+                            else deleteAskId = pageBookmark?.id
                             showControls = true
                             controlsTouchTick++
                         }) {
@@ -1267,7 +1233,7 @@ fun PdfViewerScreen(
                                     onClick = {
                                         showOverflowMenu = false
                                         controlsTouchTick++
-                                        sharePdf(context, uri, filename) {
+                                        sharePdf(context, viewModel.addressNow(uri), filename) {
                                             showControls = true
                                             controlsTouchTick++
                                         }
@@ -1279,11 +1245,26 @@ fun PdfViewerScreen(
                                     onClick = {
                                         showOverflowMenu = false
                                         controlsTouchTick++
-                                        printPdf(context, uri, filename) {
+                                        printPdf(context, viewModel.addressNow(uri), filename) {
                                             scope.launch { snackbarHostState.showSnackbar("Couldn't print this PDF") }
                                         }
                                     },
                                 )
+                                // @spec VIEW-EXT-013
+                                if (com.lumen.app.domain.model.ExternalAccessFeature.OFFERS_ENABLED &&
+                                    access != null && !access.coveredByLibrary
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Save to ${LumenPdfsFolder.FOLDER_NAME}") },
+                                        leadingIcon = { Icon(Icons.Default.CreateNewFolder, contentDescription = null) },
+                                        enabled = !saving,
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            controlsTouchTick++
+                                            viewModel.saveToLumenPdfs(uri, filename)
+                                        },
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text("Save a copy") },
                                     leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
@@ -1553,50 +1534,6 @@ internal fun handleExternalLink(
     }
 }
 
-/** Streams the PDF into [dest], a file the system picker returned. False when it failed. */
-// @spec VIEW-COPY-001
-internal fun savePdfCopy(resolver: ContentResolver, src: Uri, dest: Uri): Boolean {
-    // The picker also lets the reader choose the open PDF itself.
-    val destId = SafDocumentUris.documentIdOf(dest.toString())
-    if (destId != null && src.authority == dest.authority &&
-        destId == SafDocumentUris.documentIdOf(src.toString())
-    ) return false
-    var written = 0L
-    return try {
-        resolver.openInputStream(src)!!.use { input ->
-            val buffer = ByteArray(64 * 1024)
-            // Read before the destination is opened, so a source that fails at once leaves it alone.
-            var n = input.read(buffer)
-            check(n > 0) { "empty source" }
-            // "rw" keeps the old bytes until they are overwritten: the destination may be the
-            // open PDF under another provider's URI, which "wt" would empty before it is read.
-            val output = runCatching { resolver.openFileDescriptor(dest, "rw") }.getOrNull()
-                ?.let { ParcelFileDescriptor.AutoCloseOutputStream(it) }
-                ?: resolver.openOutputStream(dest, "wt")!!
-            output.use { out ->
-                while (n >= 0) {
-                    out.write(buffer, 0, n)
-                    written += n
-                    n = input.read(buffer)
-                }
-                // Cut off what is left of a longer file that was there before.
-                (out as? FileOutputStream)?.channel?.let { if (it.size() > written) it.truncate(written) }
-            }
-        }
-        true
-    } catch (_: Exception) {
-        // The reader may have picked a file that already existed; one we have not
-        // written to yet is deleted only when it is the picker's new empty file.
-        val leftover = written > 0L || runCatching {
-            resolver.query(dest, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
-                it.moveToFirst() && !it.isNull(0) && it.getLong(0) == 0L
-            } == true
-        }.getOrDefault(false)
-        if (leftover) runCatching { DocumentsContract.deleteDocument(resolver, dest) }
-        false
-    }
-}
-
 private fun sharePdf(
     context: android.content.Context,
     rawUri: String,
@@ -1633,7 +1570,7 @@ private fun sharePdf(
 private fun BookmarksSheet(
     bookmarks: List<BookmarkEntity>,
     onJump: (Int) -> Unit,
-    onDelete: (Long) -> Unit,
+    onDelete: (BookmarkEntity) -> Unit,
     onEditNote: (BookmarkEntity) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -1700,7 +1637,7 @@ private fun BookmarksSheet(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            IconButton(onClick = { onDelete(bm.id) }) {
+                            IconButton(onClick = { onDelete(bm) }) {
                                 Icon(
                                     Icons.Default.Delete,
                                     contentDescription = "Delete bookmark on page ${bm.pageNumber + 1}",
@@ -1778,17 +1715,14 @@ private fun PdfErrorScreen(
     }
 }
 
-/**
- * The keep offer, in the same floating-card idiom as the zoom pill. Only
- * KEEP_FILE is presented (LIB-EXT-021).
- */
-// @spec VIEW-EXT-003, VIEW-EXT-007
+/** The card about a PDF from another app, in the same floating style as the zoom pill. */
+// @spec VIEW-EXT-003, VIEW-EXT-013
 @Composable
-private fun ExternalAccessBanner(
-    offer: ExternalAccessOffer,
-    onAddFolder: () -> Unit,
-    onKeepFile: () -> Unit,
-    onMakePermanent: () -> Unit,
+private fun ExternalPdfCard(
+    searchable: Boolean,
+    saving: Boolean,
+    onSave: () -> Unit,
+    onChooseFile: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1805,8 +1739,13 @@ private fun ExternalAccessBanner(
         Column(modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = "Lumen can't search this PDF yet. Choose the file once to make it searchable " +
-                        "for 7 days after you last open it. Lumen doesn't copy the file.",
+                    text = if (searchable) {
+                        "This PDF is from another app. Lumen keeps it for 7 days after you last open it. " +
+                            "Save it to keep it for good."
+                    } else {
+                        "Lumen can't search this PDF yet. Save it to keep it in your library, or choose the " +
+                            "file once to make it searchable for 7 days without a copy."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
@@ -1820,175 +1759,53 @@ private fun ExternalAccessBanner(
                     )
                 }
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                when (offer) {
-                    ExternalAccessOffer.ADD_FOLDER ->
-                        TextButton(onClick = onAddFolder) { Text("Add its folder to Lumen") }
-                    ExternalAccessOffer.KEEP_FILE ->
-                        TextButton(onClick = onKeepFile) { Text("Keep this PDF searchable") }
-                    ExternalAccessOffer.LUMEN_PDFS_FLOW -> {
-                        TextButton(onClick = onKeepFile) { Text("Keep access") }
-                        TextButton(onClick = onMakePermanent) { Text("Make permanent") }
-                    }
-                    ExternalAccessOffer.NONE -> Unit
+            FlowRow(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                if (!searchable) TextButton(onClick = onChooseFile) { Text("Choose the file") }
+                TextButton(onClick = onSave, enabled = !saving) {
+                    Text(if (saving) "Saving…" else "Save to ${LumenPdfsFolder.FOLDER_NAME}")
                 }
             }
         }
     }
 }
 
-/**
- * Guided "Make this PDF permanent" sheet (Downloads root, API 30+): the
- * Download root itself is ungrantable, so the user moves the file — with their
- * own file manager, Lumen never copies or moves anything — into a grantable
- * `Download/Lumen-pdfs` folder and adds that to the library.
- */
-// @spec VIEW-EXT-007
+/** Shown once, before Android's own folder screen, which does not say what it is for. */
+// @spec VIEW-EXT-013
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun LumenPdfsFlowSheet(
-    filename: String,
-    sourceFolder: String?,
-    folderReady: Boolean?,
-    onShowFileLocation: () -> Unit,
-    onAddLumenPdfs: () -> Unit,
-    onDismiss: () -> Unit,
-) {
+private fun SaveFolderSheet(folderReady: Boolean?, onContinue: () -> Unit, onDismiss: () -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(modifier = Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+        Column(
+            modifier = Modifier
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+        ) {
             Text(
-                "Make this PDF permanent",
+                "Save to ${LumenPdfsFolder.FOLDER_NAME}",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(8.dp))
             Text(
-                "Lumen never moves or copies your files. Move this PDF once and Lumen will keep it indexed.",
-                style = MaterialTheme.typography.bodySmall,
+                "Lumen saves your PDFs in Download/${LumenPdfsFolder.FOLDER_NAME} on this phone. " +
+                    "Android asks you to allow this folder. " +
+                    if (folderReady == false) {
+                        "On the next screen, open Download, make a new folder called " +
+                            "${LumenPdfsFolder.FOLDER_NAME}, open it and tap Use this folder. "
+                    } else {
+                        "On the next screen, tap Use this folder, then Allow. "
+                    } +
+                    "You only do this once.",
+                style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(Modifier.height(16.dp))
-            LumenPdfsStepRow(
-                number = "1",
-                text = "Create the folder Download/${LumenPdfsFolder.FOLDER_NAME}",
-            ) {
-                Text(
-                    text = when (folderReady) {
-                        null -> "Creating…"
-                        true -> "Ready"
-                        false -> "Couldn't create it"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (folderReady == false) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.primary
-                    },
-                )
-            }
-            if (folderReady == false) {
-                Text(
-                    "You can create \"${LumenPdfsFolder.FOLDER_NAME}\" inside Download yourself in your file manager, then continue.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 32.dp, top = 2.dp),
-                )
-            }
-            Spacer(Modifier.height(10.dp))
-            LumenPdfsStepRow(
-                number = "2",
-                text = "Move this PDF into ${LumenPdfsFolder.FOLDER_NAME} with your file manager",
-            ) {
-                TextButton(onClick = onShowFileLocation) { Text("Show file location") }
-            }
-            // The folder jump is best-effort — some file managers open wherever
-            // they please — so the name and place to look for are always spelled
-            // out; the user can navigate there by hand regardless.
-            // @spec VIEW-EXT-008
-            Text(
-                text = if (sourceFolder != null) {
-                    "Look for “$filename” in $sourceFolder."
-                } else {
-                    "Look for “$filename”."
-                },
-                style = MaterialTheme.typography.bodySmall,
-                fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(start = 32.dp, top = 2.dp),
-            )
-            Spacer(Modifier.height(10.dp))
-            LumenPdfsStepRow(
-                number = "3",
-                text = "Add ${LumenPdfsFolder.FOLDER_NAME} to your library",
-            ) {
-                TextButton(onClick = onAddLumenPdfs) { Text("Add to library") }
+            Spacer(Modifier.height(20.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+                Spacer(Modifier.width(8.dp))
+                Button(onClick = onContinue, enabled = folderReady != null) { Text("Continue") }
             }
         }
     }
-}
-
-@Composable
-private fun LumenPdfsStepRow(
-    number: String,
-    text: String,
-    trailing: @Composable () -> Unit,
-) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Surface(
-            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.10f),
-            shape = RoundedCornerShape(percent = 50),
-        ) {
-            Text(
-                number,
-                style = MaterialTheme.typography.labelMedium,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-            )
-        }
-        Spacer(Modifier.width(10.dp))
-        Text(
-            text,
-            style = MaterialTheme.typography.bodyMedium,
-            modifier = Modifier.weight(1f),
-        )
-        trailing()
-    }
-}
-
-/**
- * Best-effort jump to the document's own folder in the system Files app for
- * the guided flow's move step — the same directory-typed VIEW intent shape
- * the library's Location row uses; where nothing handles it, the step text
- * still tells the user where to go.
- */
-// @spec VIEW-EXT-007
-private fun openFolderForDocument(
-    context: android.content.Context,
-    docUri: String,
-    onError: () -> Unit,
-) {
-    // Volume-correct: the document's own containing folder — an SD-card
-    // Download file must not open internal storage's Download — falling back
-    // to the primary Download directory when none is derivable.
-    val folderUri = runCatching {
-        Uri.parse(
-            ExternalAccessPickerTargets.containingFolderInitialUri(docUri)
-                ?: ExternalAccessPickerTargets.downloadsInitialUri()
-        )
-    }.getOrNull()
-    if (folderUri == null) {
-        onError()
-        return
-    }
-    val intent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(folderUri, DocumentsContract.Document.MIME_TYPE_DIR)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    runCatching { context.startActivity(intent) }.onFailure { onError() }
 }

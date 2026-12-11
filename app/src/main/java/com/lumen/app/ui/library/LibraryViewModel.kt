@@ -21,6 +21,7 @@ import com.lumen.app.data.repository.LibraryRepository
 import com.lumen.app.di.ApplicationScope
 import com.lumen.app.domain.usecase.AddFolderUseCase
 import com.lumen.app.domain.usecase.ExternalDocuments
+import com.lumen.app.domain.usecase.IndexLibraryUseCase
 import com.lumen.app.domain.usecase.RenameDocumentFileUseCase
 import com.lumen.app.ui.common.folderDisplayName
 import com.lumen.app.worker.IndexWorker
@@ -52,6 +53,7 @@ class LibraryViewModel @Inject constructor(
     private val safRepository: SafRepository,
     private val renameDocumentFileUseCase: RenameDocumentFileUseCase,
     private val externalDocuments: ExternalDocuments,
+    private val indexLibrary: IndexLibraryUseCase,
     externalOpenDao: ExternalOpenDao,
     @ApplicationScope private val appScope: CoroutineScope,
 ) : ViewModel() {
@@ -107,7 +109,23 @@ class LibraryViewModel @Inject constructor(
 
     fun setSortOrder(order: LibrarySortOrder) {
         sortOrder.value = order
-        viewModelScope.launch { safRepository.saveLibrarySortOrder(order.name) }
+        appScope.launch { safRepository.saveLibrarySortOrder(order.name) }
+    }
+
+    /** Grid or list; null until the saved choice is known, so the other one never flashes. */
+    // @spec LIB-GRID-001
+    val gridMode: StateFlow<Boolean?> = safRepository.libraryGrid
+        .map<Boolean, Boolean?> { it }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    fun setGridMode(grid: Boolean) {
+        appScope.launch { safRepository.saveLibraryGrid(grid) }
+    }
+
+    /** Looks for new and changed PDFs; what is read already is not read again. */
+    // @spec SEARCH-STAT-003
+    fun checkFolders() {
+        appScope.launch { indexLibrary(ExistingWorkPolicy.REPLACE) }
     }
 
     fun reindexFolder(treeUri: String) {
@@ -132,6 +150,9 @@ class LibraryViewModel @Inject constructor(
 
     private val _selectedDocOcrPages = MutableStateFlow(0)
     val selectedDocOcrPages: StateFlow<Int> = _selectedDocOcrPages
+
+    private val _selectedDocUnreadPages = MutableStateFlow(0)
+    val selectedDocUnreadPages: StateFlow<Int> = _selectedDocUnreadPages
 
     /** docUri → bookmark count, driving the Library's bookmarked filter + badges. */
     val bookmarkCounts: StateFlow<Map<String, Int>> = bookmarkDao.observeCountsByDocument()
@@ -175,6 +196,7 @@ class LibraryViewModel @Inject constructor(
         viewModelScope.launch {
             selectedDocument.collectLatest { doc ->
                 _selectedDocOcrPages.value = if (doc != null) pageDao.getOcrPageCount(doc.id) else 0
+                _selectedDocUnreadPages.value = if (doc != null) pageDao.failedOcrCount(doc.id) else 0
             }
         }
     }
@@ -274,7 +296,7 @@ class LibraryViewModel @Inject constructor(
     }
 
     fun addFolder(treeUri: Uri) {
-        viewModelScope.launch { addFolderAndWait(treeUri) }
+        appScope.launch { addFolderAndWait(treeUri) }
     }
 
     /** Awaitable add, for flows that go on once the folder is there. False when a library

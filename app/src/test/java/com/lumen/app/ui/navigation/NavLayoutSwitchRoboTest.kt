@@ -5,6 +5,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -57,6 +59,8 @@ class NavLayoutSwitchRoboTest {
         var stackRoot: String? = null
         var backDispatcher: OnBackPressedDispatcher? = null
         var exitRequested: Boolean = false
+        /** Something is typed in the search field; Back clears it first. */
+        val query: MutableState<Boolean> = mutableStateOf(false)
     }
 
     @Composable
@@ -88,41 +92,38 @@ class NavLayoutSwitchRoboTest {
             navController.navigate("viewer/$uri") { launchSingleTop = true }
         }
 
-        Column {
-            if (currentRoute in tabRoutes) {
-                tabRoutesFor(layoutMode).forEach { route ->
-                    Text(
-                        text = "tab:$route",
-                        modifier = Modifier
-                            .testTag("tab:$route")
-                            .clickable {
-                                // @spec NAV-014
-                                navController.navigate(route) { barNavOptions(stackRoot) }
-                            },
-                    )
+        // A Scaffold like the app's: it composes the NavHost late, which decides whose Back wins.
+        Scaffold(
+            bottomBar = {
+                Column {
+                    if (currentRoute in tabRoutes) {
+                        tabRoutesFor(layoutMode).forEach { route ->
+                            Text(
+                                text = "tab:$route",
+                                modifier = Modifier
+                                    .testTag("tab:$route")
+                                    .clickable {
+                                        // @spec NAV-014
+                                        navController.navigate(route) { barNavOptions(stackRoot) }
+                                    },
+                            )
+                        }
+                    }
                 }
-            }
-            NavHost(navController = navController, startDestination = graphStart) {
-                composable(Screen.Search.route) { Text("s", Modifier.testTag("screen:search")) }
-                composable(Screen.Library.route) { Text("l", Modifier.testTag("screen:library")) }
-                composable(Screen.Documents.route) { Text("d", Modifier.testTag("screen:documents")) }
-                composable(Screen.Settings.route) { Text("g", Modifier.testTag("screen:settings")) }
+            },
+        ) { padding ->
+            NavHost(navController, startDestination = graphStart, modifier = Modifier.padding(padding)) {
+                listOf(Screen.Search, Screen.Library, Screen.Documents, Screen.Settings).forEach { screen ->
+                    composable(screen.route) {
+                        // @spec NAV-015
+                        StaleRootBackGuard(navController, screen.route, layoutMode, stackRoot) {
+                            capture.exitRequested = true
+                        }
+                        BackHandler(enabled = capture.query.value) { capture.query.value = false }
+                        Text(screen.route, Modifier.testTag("screen:${screen.route}"))
+                    }
+                }
                 composable("viewer/{uri}") { Text("v", Modifier.testTag("screen:viewer")) }
-            }
-        }
-
-        // After the NavHost, mirroring LumenNavGraph: the dispatcher is LIFO
-        // and the guard must register after the NavController's own pop
-        // callback to win while enabled. The production exit branch calls
-        // activity.finish(); the harness records it instead.
-        // @spec NAV-015
-        val backTarget = backGuardTarget(currentRoute, layoutMode, stackRoot)
-        BackHandler(enabled = backTarget != null) {
-            val target = backTarget ?: return@BackHandler
-            if (currentRoute == target) {
-                capture.exitRequested = true
-            } else {
-                navController.navigate(target) { barNavOptions(stackRoot) }
             }
         }
     }
@@ -237,6 +238,13 @@ class NavLayoutSwitchRoboTest {
         rule.waitForIdle()
         rule.onNodeWithTag("tab:documents").performClick()
         rule.waitForIdle()
+
+        // @spec SEARCH-UI-019
+        rule.runOnIdle { h.capture.query.value = true }
+        rule.waitForIdle()
+        rule.runOnIdle { h.capture.backDispatcher!!.onBackPressed() }
+        rule.waitForIdle()
+        assertEquals(listOf(false, false), listOf(h.capture.query.value, h.capture.exitRequested))
 
         rule.runOnIdle { h.capture.backDispatcher!!.onBackPressed() }
         rule.waitForIdle()

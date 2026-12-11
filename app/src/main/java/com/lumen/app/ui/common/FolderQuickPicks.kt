@@ -1,7 +1,9 @@
 package com.lumen.app.ui.common
 
 import android.net.Uri
+import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -19,7 +21,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.lumen.app.data.fs.ExternalAccessOffers
 
 /**
  * Quick-pick targets for the SAF folder picker: the well-known folders on the
@@ -30,10 +34,10 @@ import androidx.compose.ui.unit.dp
  */
 // @spec LIB-QPK-001, LIB-QPK-002
 enum class QuickPickFolder(val label: String, val documentId: String) {
+    DOCUMENTS("Documents", "primary:Documents"),
     // Android's on-disk folder is literally named "Download" (no s); the chip
     // label uses the plural users know from the Files app.
     DOWNLOADS("Downloads", "primary:Download"),
-    DOCUMENTS("Documents", "primary:Documents"),
 }
 
 private const val EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents"
@@ -76,18 +80,28 @@ fun FolderQuickPickRow(
     modifier: Modifier = Modifier,
     showChooseFolder: Boolean = true,
 ) {
-    FlowRow(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        QuickPickFolder.entries.forEach { target ->
-            QuickPickChip(label = target.label, showIcon = true) {
-                onPick(Uri.parse(quickPickInitialUriString(target.documentId)))
+    Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            QuickPickFolder.entries.forEach { target ->
+                QuickPickChip(label = target.label, showIcon = true) {
+                    onPick(Uri.parse(quickPickInitialUriString(target.documentId)))
+                }
+            }
+            if (showChooseFolder) {
+                QuickPickChip(label = "Choose folder…", showIcon = false) { onPick(null) }
             }
         }
-        if (showChooseFolder) {
-            QuickPickChip(label = "Choose folder…", showIcon = false) { onPick(null) }
+        if (Build.VERSION.SDK_INT >= ExternalAccessOffers.RESTRICTED_PICKER_API) {
+            Text(
+                "Android doesn't share the Downloads folder itself. Choose or make a folder inside it.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(top = 8.dp),
+            )
         }
     }
 }

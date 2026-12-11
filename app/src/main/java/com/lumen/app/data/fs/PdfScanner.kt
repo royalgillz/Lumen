@@ -21,6 +21,12 @@ data class PdfFile(
 class ScanFailedException(directoryUri: Uri) :
     Exception("Provider returned no cursor for $directoryUri")
 
+/** Android keeps a deleted file in its folder for 30 days, and one that is still being
+ *  downloaded, under such a name. */
+// @spec LIB-IDX-021
+internal fun isInAndroidsTrash(name: String): Boolean =
+    name.startsWith(".trashed-") || name.startsWith(".pending-")
+
 @Singleton
 class PdfScanner @Inject constructor(
     @ApplicationContext private val context: Context
@@ -120,6 +126,8 @@ class PdfScanner @Inject constructor(
                 val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
 
                 when {
+                    isInAndroidsTrash(name) -> Unit
+
                     mime == DocumentsContract.Document.MIME_TYPE_DIR ->
                         if (docId !in skipIds) results += collectPdfs(treeUri, docUri, skipIds)
 

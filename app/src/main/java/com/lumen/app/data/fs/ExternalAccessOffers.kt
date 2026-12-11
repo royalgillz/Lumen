@@ -2,8 +2,7 @@ package com.lumen.app.data.fs
 
 /**
  * Which access escape hatch (if any) Lumen offers for an externally opened
- * document whose grant is transient. [LUMEN_PDFS_FLOW] is never exclusive —
- * the UI presents it alongside the [KEEP_FILE] re-pick.
+ * document whose grant is transient.
  */
 enum class ExternalAccessOffer {
     /** Nothing to offer: access already persists, a library folder covers the
@@ -17,11 +16,6 @@ enum class ExternalAccessOffer {
     /** Single-file ACTION_OPEN_DOCUMENT re-pick — the one persistable grant
      *  available when no folder grant is possible. */
     KEEP_FILE,
-
-    /** Guided create-Download/Lumen-pdfs → user moves the file → add-folder
-     *  flow, for Download-root documents on API >= 30 where the root itself is
-     *  ungrantable. Offered alongside [KEEP_FILE]. */
-    LUMEN_PDFS_FLOW,
 }
 
 /**
@@ -38,7 +32,7 @@ object ExternalAccessOffers {
      *  Download directory, and Android/data|obb. */
     const val RESTRICTED_PICKER_API = 30
 
-    // @spec LIB-EXT-007, LIB-EXT-008, LIB-EXT-009, LIB-EXT-010
+    // @spec LIB-EXT-007, LIB-EXT-008, LIB-EXT-009
     fun decide(
         docUri: String,
         apiLevel: Int,
@@ -61,12 +55,7 @@ object ExternalAccessOffers {
         if (DocumentLocations.containingFolderGrantable(docUri, apiLevel)) {
             return ExternalAccessOffer.ADD_FOLDER
         }
-        // Grant-restricted folders (API >= 30 from here on): the Download root
-        // gets the guided move flow; volume roots and Android/data|obb only
-        // the file re-pick.
-        if (DocumentLocations.isDownloadsRoot(folderId)) {
-            return ExternalAccessOffer.LUMEN_PDFS_FLOW
-        }
+        // Grant-restricted folders (API >= 30 from here on): only the file re-pick.
         return ExternalAccessOffer.KEEP_FILE
     }
 }
@@ -92,10 +81,7 @@ object ExternalAccessPickerTargets {
         return documentUriString(folder)
     }
 
-    /** Aim a picker at the Download folder (on-disk name has no 's'). */
-    fun downloadsInitialUri(): String = documentUriString("primary:Download")
-
-    /** Aim the LUMEN_PDFS_FLOW add-folder picker at Download/Lumen-pdfs. */
+    /** Aim the folder picker at Download/Lumen-pdfs. */
     fun lumenPdfsInitialUri(): String = documentUriString(LumenPdfsFolder.DOCUMENT_ID)
 
     private fun documentUriString(documentId: String): String =

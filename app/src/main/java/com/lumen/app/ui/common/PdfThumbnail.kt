@@ -57,8 +57,9 @@ fun PdfThumbnail(
                     val pageWidthPts = bounds.x1 - bounds.x0
                     val pageHeightPts = bounds.y1 - bounds.y0
                     if (pageWidthPts <= 0f || pageHeightPts <= 0f) return@withMuPdfDocument null
-                    val targetPx = 96f
-                    val scale = (targetPx / pageWidthPts).coerceAtLeast(0.01f)
+                    // Fits a grid card, for upright and wide pages; also limits very tall ones.
+                    // @spec LIB-THUMB-001
+                    val scale = minOf(480f / pageWidthPts, 340f / pageHeightPts).coerceAtLeast(0.01f)
                     val matrix = Matrix(scale, scale)
                     // Share the global render permit; AndroidDrawDevice renders
                     // natively onto opaque white (see MuPdfPageRenderer.renderPage).

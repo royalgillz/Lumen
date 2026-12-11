@@ -59,7 +59,7 @@ class DocumentLocationsExternalTest {
         assertNull(DocumentLocations.containingFolderIdOf("primary:"))
     }
 
-    // @spec LIB-EXT-010
+    // @spec LIB-EXT-009
     @Test
     fun isDownloadsRoot_matchesTheDownloadDirectoryOnAnyVolume() {
         assertTrue(DocumentLocations.isDownloadsRoot("primary:Download"))

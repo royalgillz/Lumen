@@ -139,7 +139,12 @@ class ExternalDocumentsTest {
         context as Application, PdfHighlighter(context),
         SearchRepository(db.pageTextDao(), db.documentDao(), db.bookmarkDao(), Dispatchers.Default),
         saf, db.pageDao(), db.documentDao(), db.documentTitleDao(), db.externalOpenDao(), db.bookmarkDao(),
-        IndexExternalDocumentUseCase(work.workManager, db.documentDao()), keep, external, appScope,
+        IndexExternalDocumentUseCase(work.workManager, db.documentDao()), keep, external,
+        SaveToLumenPdfsUseCase(
+            context, saf, LibraryRepository(saf, db.documentDao()), external, db.renameDao(),
+            IndexLibraryUseCase(LibraryRepository(saf, db.documentDao()), work.workManager),
+        ),
+        appScope,
     )
 
     private fun await(what: String, condition: suspend () -> Boolean) {
@@ -346,6 +351,13 @@ class ExternalDocumentsTest {
 
         row(inLibrary, treeUri = tree.toString(), size = 10)
         assertEquals(inLibrary, external.searchableCopyOf(Uri.parse(mail)))
+        val id = db.documentDao().getByUri(inLibrary)!!.id
+        for (status in listOf(DocumentEntity.STATUS_PENDING, DocumentEntity.STATUS_ENCRYPTED)) {
+            db.documentDao().updateStatus(id, status)
+            assertEquals("already in the library", inLibrary, external.searchableCopyOf(Uri.parse(mail)))
+        }
+        db.documentDao().updateStatus(id, DocumentEntity.STATUS_ERROR)
+        assertNull(external.searchableCopyOf(Uri.parse(mail)))
         assertNull("size not known", external.searchableCopyOf(Uri.parse(doc("empty"))))
         assertNull(external.searchableCopyOf(Uri.parse(doc("gone"))))
     }

@@ -49,6 +49,10 @@ class PdfDocumentViewTest {
         assertEquals(w to h, it.width to it.height)
     }
 
+    // @spec VIEW-RENDER-009
+    @Test
+    fun `a key press does not tint the pages`() = assertFalse(view().defaultFocusHighlightEnabled)
+
     private fun idle(ms: Long) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
 
     private fun PdfDocumentView.values() = FloatArray(9).also {

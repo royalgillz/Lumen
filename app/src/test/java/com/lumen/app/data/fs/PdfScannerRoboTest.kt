@@ -80,6 +80,20 @@ class PdfScannerRoboTest {
         assertEquals(listOf("a.pdf", "b.pdf"), found.map { it.filename }.sorted())
     }
 
+    // Android renames a deleted file where it is, and removes it 30 days later.
+    // @spec LIB-IDX-021
+    @Test
+    fun deletedAndUnfinishedFiles_areLeftOut() {
+        FakeDocsProvider.responses["root"] = {
+            cursorOf(
+                row("1", ".trashed-1999999999-a.pdf", "application/pdf", 123L, 10L),
+                row("2", ".pending-1999999999-b.pdf", "application/pdf", 123L, 10L),
+                row("3", "c.pdf", "application/pdf", 123L, 10L),
+            )
+        }
+        assertEquals(listOf("c.pdf"), scanner.scanTree(treeUri).map { it.filename })
+    }
+
     // @spec LIB-DUP-002
     @Test
     fun skippedFolders_areLeftOut_withEverythingInThem() {

@@ -193,6 +193,9 @@ class FtsQuerySanitizerTest {
     fun wordWithSymbol_onlyItsOpenEndIsAPrefix() {
         assertEquals("r&d", FtsQuerySanitizer.sanitize("R&D"))
         assertEquals("c++ guide*", FtsQuerySanitizer.sanitize("C++ guide"))
+        // The end of a sentence is no symbol: it finds "visas" too.
+        assertEquals("extend* visa*", FtsQuerySanitizer.sanitize("Extend visa?"))
+        assertEquals("extend* visa*", FtsQuerySanitizer.sanitize("extend visa！"))
         assertEquals("\"c++ guide*\"", FtsQuerySanitizer.sanitize("\"C++ guide\""))
         assertEquals("foo&bar*", FtsQuerySanitizer.sanitize("foo&bar"))
     }

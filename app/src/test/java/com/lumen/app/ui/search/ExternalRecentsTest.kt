@@ -10,13 +10,10 @@ class ExternalRecentsTest {
 
     // ── keepFilePickApplies: offer → picker applicability ─────────────────────
 
-    // The file re-pick is the applicable escape hatch for KEEP_FILE, and for
-    // LUMEN_PDFS_FLOW too — the guided-move offer is never exclusive of it.
     // @spec SEARCH-UI-012
     @Test
-    fun keepFilePick_appliesForKeepFileAndLumenPdfsFlow() {
+    fun keepFilePick_appliesForKeepFile() {
         assertTrue(keepFilePickApplies(ExternalAccessOffer.KEEP_FILE))
-        assertTrue(keepFilePickApplies(ExternalAccessOffer.LUMEN_PDFS_FLOW))
     }
 
     // NONE (access already fine) and ADD_FOLDER (folder-based hatch, owned by

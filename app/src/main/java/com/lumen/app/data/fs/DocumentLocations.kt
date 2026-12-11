@@ -92,7 +92,7 @@ object DocumentLocations {
      *  is literally "Download"). Volume-agnostic and case-insensitive: the
      *  tree-picker restriction names "the Download directory" without
      *  qualifying the volume, and FUSE storage is case-insensitive. */
-    // @spec LIB-EXT-010
+    // @spec LIB-EXT-009
     fun isDownloadsRoot(folderId: String): Boolean =
         pathOf(folderId).equals("Download", ignoreCase = true)
 

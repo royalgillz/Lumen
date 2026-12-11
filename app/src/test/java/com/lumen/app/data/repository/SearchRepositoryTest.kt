@@ -154,9 +154,9 @@ class SearchRepositoryTest {
 
         assertEquals(
             mapOf(
-                "Bank statement May.pdf" to "Filename matches your query. Needs a password.",
-                "Bank statement June.pdf" to "Filename matches your query. Its text could not be read.",
-                "Bank statement July.pdf" to "Filename matches your query. Not indexed yet.",
+                "Bank statement May.pdf" to "Name matches your query. Needs a password.",
+                "Bank statement June.pdf" to "Name matches your query. Its text could not be read.",
+                "Bank statement July.pdf" to "Name matches your query. Not indexed yet.",
             ),
             snippets,
         )

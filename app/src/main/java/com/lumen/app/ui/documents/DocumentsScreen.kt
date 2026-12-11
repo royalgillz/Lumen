@@ -11,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -21,6 +22,7 @@ import com.lumen.app.ui.library.RenameDocumentDialogHost
 import com.lumen.app.ui.library.LibraryDocumentSheetHost
 import com.lumen.app.ui.library.LibraryEmptyState
 import com.lumen.app.ui.library.LibraryViewModel
+import com.lumen.app.ui.library.libraryGridColumns
 import com.lumen.app.ui.library.savedPageOf
 import com.lumen.app.ui.library.LostAccessBanner
 import com.lumen.app.ui.library.NothingIndexedState
@@ -47,7 +49,8 @@ fun DocumentsScreen(
 ) {
     val documentsOrNull by libraryViewModel.documents.collectAsState()
     val foldersOrNull by libraryViewModel.folders.collectAsState()
-    val isContentLoaded = documentsOrNull != null && foldersOrNull != null
+    val gridMode by libraryViewModel.gridMode.collectAsState()
+    val isContentLoaded = documentsOrNull != null && foldersOrNull != null && gridMode != null
     val documents = documentsOrNull.orEmpty()
     val folders = foldersOrNull.orEmpty()
     val isIndexing by libraryViewModel.isIndexing.collectAsState()
@@ -58,7 +61,7 @@ fun DocumentsScreen(
     val lostPermissionFolders by libraryViewModel.lostPermissionFolders.collectAsState()
     // @spec LIB-CNT-007
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { libraryViewModel.recheckFolderAccess() }
-    var gridMode by rememberSaveable { mutableStateOf(true) }
+    val gridColumns = libraryGridColumns(LocalConfiguration.current.screenWidthDp)
     var bookmarkedOnly by rememberSaveable { mutableStateOf(false) }
     val otherAppPdfs by libraryViewModel.otherAppPdfs.collectAsState()
     var otherAppsChosen by rememberSaveable { mutableStateOf<Boolean?>(null) }
@@ -112,13 +115,20 @@ fun DocumentsScreen(
         } else if (isContentLoaded && noFolders) {
             item { LibraryEmptyState(onPick = { folderPickerLauncher.launch(it) }) }
         } else if (isContentLoaded) {
-            if (lostPermissionFolders.isNotEmpty()) {
-                item { LostAccessBanner(folderCount = lostPermissionFolders.size) }
+            // Part of the first item: a list keeps its place, so an item that joins it later is
+            // out of sight.
+            // @spec LIB-CNT-007
+            val lostAccess = @Composable {
+                if (lostPermissionFolders.isNotEmpty()) LostAccessBanner(folderCount = lostPermissionFolders.size)
             }
             if (documents.isEmpty()) {
-                item { NothingIndexedState(isIndexing = isIndexing, onIndexNow = { libraryViewModel.indexNow() }) }
-            } else {
                 item {
+                    lostAccess()
+                    NothingIndexedState(isIndexing = isIndexing, onIndexNow = { libraryViewModel.indexNow() })
+                }
+            } else {
+                item(key = "index-health") {
+                    lostAccess()
                     IndexHealthCard(
                         documents = documents,
                         folderStats = libraryViewModel.folderStats,
@@ -141,10 +151,10 @@ fun DocumentsScreen(
                     customTitles = customTitles,
                     lastPages = lastPages,
                     bookmarkedOnly = bookmarkedOnly,
-                    gridMode = gridMode,
+                    gridColumns = if (gridMode == true) gridColumns else 0,
                     sortOrder = sortOrder,
                     onToggleBookmarkedOnly = { bookmarkedOnly = !bookmarkedOnly },
-                    onToggleGrid = { gridMode = !gridMode },
+                    onToggleGrid = { libraryViewModel.setGridMode(gridMode != true) },
                     onSetSortOrder = { libraryViewModel.setSortOrder(it) },
                     onTapDocument = { doc: DocumentEntity -> libraryViewModel.showDocumentDetail(doc) },
                     onLongPressDocument = { renameTargetUri = it.uri },
@@ -161,6 +171,8 @@ fun DocumentsScreen(
         // The idle view IS the library here — clearing the query "opens" it.
         // @spec NAV-005
         onOpenLibrary = { searchViewModel.query.value = "" },
+        // @spec SEARCH-STAT-003
+        onAddFolder = { folderPickerLauncher.launch(null) },
         showNoIndexPrompt = false,
         // This screen already hosts the detail sheet for this nav entry.
         hostDocumentSheet = false,
