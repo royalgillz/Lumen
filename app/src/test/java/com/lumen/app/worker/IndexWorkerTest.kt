@@ -24,6 +24,7 @@ import com.lumen.app.data.db.LumenDatabase
 import com.lumen.app.data.db.entity.DocumentEntity
 import com.lumen.app.data.fs.PdfScanner
 import com.lumen.app.data.fs.SafRepository
+import com.lumen.app.data.ocr.OcrPage
 import com.lumen.app.data.pdf.PdfTextExtractor
 import com.lumen.app.data.repository.InMemoryPreferences
 import com.lumen.app.data.repository.LibraryRepository
@@ -69,6 +70,10 @@ class IndexWorkerTest {
     private val c = file(folder, "vol:Docs/Work/c.pdf")
 
     private val read = mutableListOf<String>()
+    /** Files whose pages are images, with how many they have. */
+    private val scans = mutableMapOf<String, Int>()
+    /** An ordinary file with one empty page. */
+    private var blankPage: String? = null
     private var onRead: suspend (String) -> Unit = {}
 
     @Before
@@ -112,6 +117,65 @@ class IndexWorkerTest {
         val (done, now, waits) = listOf("indexed", "indexing", "pending")
         assertEquals(listOf(listOf(now, waits, waits), listOf(done, now, waits), listOf(done, done, now)), seen)
         assertEquals("one row each", 3, runBlocking { db.documentDao().observeAll().first().size })
+    }
+
+    // @spec LIB-IDX-019, LIB-IDX-016
+    @Test
+    fun textComesFirst_thenScans_shortestFirst() {
+        scans += mapOf(a to 3, b to 1)
+        run(IndexWorker.buildRequest(folder))
+        assertEquals(listOf(a, b, c, "scan $b", "scan $a"), read)
+        assertEquals(List(3) { DocumentEntity.STATUS_INDEXED }, listOf(a, b, c).map { status(it) })
+
+        // Read again: a scan stays searchable while it waits.
+        read.clear()
+        onRead = { if (it == c) assertEquals(DocumentEntity.STATUS_INDEXED, status(a)) }
+        run(IndexWorker.buildRequest(folder, force = true))
+        assertEquals(listOf(c, b, "scan $b", a, "scan $a"), read)
+        // A failed check in onRead leaves that file as an error.
+        assertEquals(List(3) { DocumentEntity.STATUS_INDEXED }, listOf(a, b, c).map { status(it) })
+    }
+
+    // @spec LIB-IDX-019, LIB-IDX-016
+    @Test
+    fun readAgain_aPdfWithABlankPage_isOutOfSearchOnlyForItsOwnTurn() {
+        blankPage = a
+        run(IndexWorker.buildRequest(folder))
+        assertEquals(listOf(a, b, c, "scan $a"), read)
+
+        read.clear()
+        onRead = { if (it != a) assertEquals(DocumentEntity.STATUS_INDEXED, status(a)) }
+        run(IndexWorker.buildRequest(folder, force = true))
+        assertEquals(listOf(a, "scan $a", b, c), read)
+        // A failed check in onRead leaves that file as an error.
+        assertEquals(List(3) { DocumentEntity.STATUS_INDEXED }, listOf(a, b, c).map { status(it) })
+    }
+
+    // @spec LIB-IDX-019
+    @Test
+    fun failedInTheTextPart_andRetriedMeanwhile_isNotReadAgainByThisPass() {
+        onRead = { uri ->
+            if (uri == a) error("cannot be read")
+            if (uri == b) db.documentDao().requestReindex(db.documentDao().getByUri(a)!!.id)
+        }
+        run(IndexWorker.buildRequest(folder))
+        assertEquals(listOf(a, b, c), read)
+        assertEquals("left to the pass Retry has queued", DocumentEntity.STATUS_PENDING, status(a))
+    }
+
+    // @spec LIB-IDX-019
+    @Test
+    fun interruptedDuringAScan_onlyTheScansAreLeft() {
+        scans += mapOf(a to 2)
+        onRead = { if (read.last().startsWith("scan")) throw CancellationException("stopped") }
+        assertThrows(CancellationException::class.java) { run(IndexWorker.buildRequest(folder)) }
+        assertEquals(listOf("indexed", "indexed"), listOf(b, c).map { status(it) })
+
+        read.clear()
+        onRead = {}
+        run(IndexWorker.buildRequest(folder))
+        assertEquals(listOf("scan $a"), read)
+        assertEquals(DocumentEntity.STATUS_INDEXED, status(a))
     }
 
     // @spec LIB-DUP-002, LIB-DUP-003
@@ -190,10 +254,19 @@ class IndexWorkerTest {
             extractText = { uri, _, _, onPage ->
                 read += uri.toString()
                 onRead(uri.toString())
-                onPage(0, "Enough text of its own to be a page that needs no recognition at all.")
+                val scanned = scans[uri.toString()] ?: 0
+                repeat(scanned) { onPage(it, "") }
+                if (uri.toString() == blankPage) onPage(1, "")
+                if (scanned == 0) onPage(0, "Enough text of its own to be a page that needs no recognition at all.")
                 PdfTextExtractor.Outcome.Done(null, null)
             },
-            readPages = { _, _, _ -> true },
+            readPages = { uri, pages, onPage ->
+                read += "scan $uri"
+                onRead(uri.toString())
+                val words = if (uri.toString() == blankPage) "" else "recognised words"
+                pages.forEach { page -> onPage(page) { OcrPage(words, null) } }
+                true
+            },
             turn = Mutex(),
         )
         val direct = Executor { it.run() }
@@ -203,7 +276,7 @@ class IndexWorkerTest {
             NoFactory,
             ProgressUpdater { _, _, _ -> Done }, ForegroundUpdater { _, _, _ -> Done },
         )
-        IndexWorker(context, params, PdfScanner(context), indexer, db.documentDao(), library, external).doWork()
+        IndexWorker(context, params, PdfScanner(context), indexer, db.documentDao(), db.pageDao(), library, external).doWork()
     }
 
     private object NoFactory : WorkerFactory() {

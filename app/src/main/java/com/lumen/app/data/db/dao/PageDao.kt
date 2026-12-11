@@ -32,6 +32,15 @@ interface PageDao {
     @Query("SELECT COUNT(*) FROM pages WHERE docId = :docId AND ocrState = 2")
     suspend fun failedOcrCount(docId: Long): Int
 
+    /** Per document of a folder, the pages that recognition reads; documents without any, or
+     *  whose text is not complete yet, are left out. */
+    // @spec LIB-IDX-019
+    @Query(
+        "SELECT d.uri AS uri, COUNT(*) AS pages FROM pages p JOIN documents d ON d.id = p.docId " +
+            "WHERE d.treeUri = :treeUri AND d.pageCount > 0 AND (p.isOcr = 1 OR p.ocrState = 1) GROUP BY d.id"
+    )
+    suspend fun scannedPages(treeUri: String): List<ScannedPages>
+
     @Query("UPDATE pages SET ocrState = :state WHERE id = :pageId")
     suspend fun setOcrState(pageId: Long, state: Int)
 
@@ -51,6 +60,8 @@ interface PageDao {
     """)
     suspend fun ocrWordBoxes(docUri: String, pages: List<Int>): List<OcrPageBoxes>
 }
+
+data class ScannedPages(val uri: String, val pages: Int)
 
 data class OcrPageBoxes(
     val pageNumber: Int,

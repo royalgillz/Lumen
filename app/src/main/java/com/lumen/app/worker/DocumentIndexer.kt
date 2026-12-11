@@ -53,11 +53,20 @@ class DocumentIndexer internal constructor(
     private val pageTextDao = database.pageTextDao()
 
     /** Throws when the file cannot be opened right now; unfinished work saved so far is kept.
-     *  An indexed document loses its text first, so check that it opens. */
-    suspend fun index(file: PdfFile, treeUri: String, redoBefore: Long = 0L, ephemeralExpiresAt: Long? = null) {
+     *  An indexed document loses its text first, so check that it opens.
+     *  With [textOnly], a document with pages to recognise stops before them, stays pending
+     *  and returns false; every other outcome is final and returns true. */
+    // @spec LIB-IDX-019
+    suspend fun index(
+        file: PdfFile,
+        treeUri: String,
+        redoBefore: Long = 0L,
+        ephemeralExpiresAt: Long? = null,
+        textOnly: Boolean = false,
+    ): Boolean {
         val uri = file.uri.toString()
         val existing = documentDao.getByUri(uri)
-        if (!needsIndexing(existing, file, redoBefore)) return
+        if (!needsIndexing(existing, file, redoBefore)) return true
 
         // Unfinished work on the same contents is continued, never repeated.
         val unfinished = existing?.takeIf {
@@ -96,14 +105,19 @@ class DocumentIndexer internal constructor(
             val failure = saveText(docId, file, deaths)
             if (failure != null) {
                 documentDao.updateStatus(docId, failure)
-                return
+                return true
             }
             documentDao.setIndexAttempts(docId, 0)
+            if (textOnly && pageDao.pendingOcr(docId).isNotEmpty()) {
+                documentDao.updateStatus(docId, DocumentEntity.STATUS_PENDING)
+                return false
+            }
             readPendingPages(docId, file.uri, deaths = 0)
         } else {
             readPendingPages(docId, file.uri, deaths)
         }
         finish(docId, file.filename)
+        return true
     }
 
     /** Stage 1. Null when every page is saved, else the status to record. */

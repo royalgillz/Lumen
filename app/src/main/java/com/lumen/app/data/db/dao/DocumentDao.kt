@@ -152,13 +152,14 @@ interface DocumentDao {
     )
     suspend fun keepLatestOpen(oldUri: String, newUri: String)
 
-    // A copy that is only listed so far must not stop one with text from moving there.
+    // A copy that is not finished yet must not stop one that is, nor one that is only listed
+    // one with some text.
     // @spec LIB-DUP-003, LIB-IDX-018
     @Query(
         "DELETE FROM documents WHERE uri = :newUri AND treeUri = :newTree AND status = 'pending' " +
-            "AND lastOpenedAt IS NULL AND NOT EXISTS (SELECT 1 FROM pages WHERE docId = documents.id) " +
-            "AND EXISTS (SELECT 1 FROM documents o JOIN pages p ON p.docId = o.id " +
-            "WHERE o.uri = :oldUri AND o.ephemeralExpiresAt IS NULL)"
+            "AND lastOpenedAt IS NULL AND EXISTS (SELECT 1 FROM documents o JOIN pages p ON p.docId = o.id " +
+            "WHERE o.uri = :oldUri AND o.ephemeralExpiresAt IS NULL AND (o.status = 'indexed' " +
+            "OR NOT EXISTS (SELECT 1 FROM pages WHERE docId = documents.id)))"
     )
     suspend fun dropUnreadCopy(oldUri: String, newUri: String, newTree: String)
 

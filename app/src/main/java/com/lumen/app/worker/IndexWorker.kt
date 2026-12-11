@@ -19,6 +19,7 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.lumen.app.R
 import com.lumen.app.data.db.dao.DocumentDao
+import com.lumen.app.data.db.dao.PageDao
 import com.lumen.app.data.db.entity.DocumentEntity
 import com.lumen.app.data.fs.PdfFile
 import com.lumen.app.data.fs.PdfScanner
@@ -42,6 +43,7 @@ class IndexWorker @AssistedInject constructor(
     private val pdfScanner: PdfScanner,
     private val documentIndexer: DocumentIndexer,
     private val documentDao: DocumentDao,
+    private val pageDao: PageDao,
     private val libraryRepository: LibraryRepository,
     private val externalDocuments: ExternalDocuments,
 ) : CoroutineWorker(context, workerParams) {
@@ -106,10 +108,7 @@ class IndexWorker @AssistedInject constructor(
         libraryRepository.removeVanishedDocuments(folderUri, pdfs.map { it.uri.toString() }.toSet(), nested)
 
         val rows = documentDao.getByTreeUri(folderUri.toString()).associateBy { it.uri }
-        // Whatever the app died on goes last, so it cannot hold up the other files.
-        val todo = pdfs
-            .filter { needsIndexing(rows[it.uri.toString()], it, redoBefore(it.uri.toString())) }
-            .sortedBy { (rows[it.uri.toString()]?.indexAttempts ?: 0) > 0 }
+        val todo = pdfs.filter { needsIndexing(rows[it.uri.toString()], it, redoBefore(it.uri.toString())) }
 
         // Every file is listed before the first is read, so the Library shows the real total.
         // @spec LIB-IDX-018
@@ -125,14 +124,39 @@ class IndexWorker @AssistedInject constructor(
             }
         )
 
-        todo.forEachIndexed { index, pdf ->
-            val position = pdfs.size - todo.size + index
-            setProgress(workDataOf(KEY_PROGRESS to position, KEY_TOTAL to pdfs.size))
-            if (!showProgress("${position + 1} / ${pdfs.size}: ${pdf.filename}")) return@withContext Result.retry()
-            if (!indexOne(pdf, treeUri = folderUri.toString(), redoBefore = redoBefore(pdf.uri.toString()))) {
-                return@withContext Result.retry()
+        var finished = pdfs.size - todo.size
+        suspend fun read(pdf: PdfFile, textOnly: Boolean): Read {
+            setProgress(workDataOf(KEY_PROGRESS to finished, KEY_TOTAL to pdfs.size))
+            if (!showProgress("${finished + 1} / ${pdfs.size}: ${pdf.filename}")) return Read.BUSY
+            val read = indexOne(pdf, folderUri.toString(), redoBefore(pdf.uri.toString()), textOnly = textOnly)
+            if (read == Read.DONE) finished++
+            return read
+        }
+
+        // A PDF's own text takes moments, recognising a scanned page takes seconds. So first
+        // the text of every new file, then the scans, shortest first. A file that is indexed
+        // is read in one go, so that it leaves the search only for its own turn. Whatever the
+        // app died on goes last of all, so it cannot hold up the other files.
+        // @spec LIB-IDX-019, LIB-IDX-016
+        val scans = pageDao.scannedPages(folderUri.toString()).map { it.uri }.toSet()
+        fun diedOn(pdf: PdfFile) = (rows[pdf.uri.toString()]?.indexAttempts ?: 0) > 0
+        val textFirst = todo.filter {
+            val uri = it.uri.toString()
+            uri !in scans && rows[uri]?.status != DocumentEntity.STATUS_INDEXED && !diedOn(it)
+        }
+        val waiting = mutableListOf<PdfFile>()
+        for (pdf in textFirst) {
+            when (read(pdf, textOnly = true)) {
+                Read.DONE -> Unit
+                Read.TEXT_ONLY -> waiting += pdf
+                Read.BUSY -> return@withContext Result.retry()
             }
         }
+
+        val pages = pageDao.scannedPages(folderUri.toString()).associate { it.uri to it.pages }
+        val rest = (todo - textFirst.toSet() + waiting)
+            .sortedWith(compareBy({ diedOn(it) }, { pages[it.uri.toString()] ?: 0 }))
+        for (pdf in rest) if (read(pdf, textOnly = false) == Read.BUSY) return@withContext Result.retry()
 
         // Last, so that a kept PDF stays in search while the folder is being read.
         // @spec LIB-EXT-022
@@ -140,15 +164,24 @@ class IndexWorker @AssistedInject constructor(
         Result.success()
     }
 
-    /** Indexes one file; a failure marks that file, unless it is indexed, and the pass goes on. False when
-     *  text recognition has stopped responding, so the whole pass must wait. */
+    private enum class Read {
+        DONE,
+        /** Its pages still have to be recognised. */
+        TEXT_ONLY,
+        /** Text recognition has stopped responding, or Android refused the notification: the
+         *  whole pass must wait. */
+        BUSY,
+    }
+
+    /** Indexes one file; a failure marks that file, unless it is indexed, and the pass goes on. */
     // @spec LIB-IDX-007, LIB-IDX-008
     private suspend fun indexOne(
         pdf: PdfFile,
         treeUri: String,
         redoBefore: Long = 0L,
         ephemeralExpiresAt: Long? = null,
-    ): Boolean {
+        textOnly: Boolean = false,
+    ): Read {
         val uri = pdf.uri.toString()
         val failure = try {
             // Reading an indexed file again first drops its stored text, so it must open.
@@ -156,8 +189,8 @@ class IndexWorker @AssistedInject constructor(
                 context.contentResolver.openFileDescriptor(pdf.uri, "r")?.close()
                     ?: throw FileNotFoundException()
             }
-            documentIndexer.index(pdf, treeUri, redoBefore, ephemeralExpiresAt)
-            return true
+            val done = documentIndexer.index(pdf, treeUri, redoBefore, ephemeralExpiresAt, textOnly)
+            return if (done) Read.DONE else Read.TEXT_ONLY
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -169,7 +202,7 @@ class IndexWorker @AssistedInject constructor(
         documentDao.getByUri(uri)?.takeIf { it.status != DocumentEntity.STATUS_INDEXED }?.let {
             documentDao.updateStatus(it.id, if (busy) DocumentEntity.STATUS_PENDING else DocumentEntity.STATUS_ERROR)
         }
-        return !busy
+        return if (busy) Read.BUSY else Read.DONE
     }
 
     /**
@@ -251,7 +284,7 @@ class IndexWorker @AssistedInject constructor(
         // DAO — a permanent row cannot be stamped.
         // @spec LIB-EXT-004, LIB-EXT-014
         if (existing != null) documentDao.setEphemeralExpiry(uriStr, expiresAt)
-        val done = indexOne(
+        val read = indexOne(
             pdf,
             treeUri = "",
             redoBefore = inputData.getLong(KEY_REDO_BEFORE, 0L),
@@ -262,7 +295,7 @@ class IndexWorker @AssistedInject constructor(
         // permanent row from ever being demoted.
         // @spec LIB-EXT-004, LIB-EXT-014
         documentDao.setEphemeralExpiry(uriStr, expiresAt)
-        return if (done) Result.success() else Result.retry()
+        return if (read == Read.BUSY) Result.retry() else Result.success()
     }
 
     private fun buildForegroundInfo(text: String): ForegroundInfo {

@@ -121,7 +121,12 @@ class LibraryRepositoryTest {
     @Test
     fun documentANewInnerFolderHasOnlyListed_movesThereWithItsText() = movesWithItsText(listed = true)
 
-    private fun movesWithItsText(listed: Boolean) = runBlocking {
+    // @spec LIB-DUP-003, LIB-IDX-019
+    @Test
+    fun documentANewInnerFolderHasReadHalfway_givesWayToTheFinishedOne() =
+        movesWithItsText(listed = true, halfway = true)
+
+    private fun movesWithItsText(listed: Boolean, halfway: Boolean = false) = runBlocking {
         library.addFolder(docs)
         add(inDocs, docs, lastOpenedAt = 20)
         val id = db.documentDao().getByUri(inDocs)!!.id
@@ -129,6 +134,10 @@ class LibraryRepositoryTest {
         library.addFolder(work)
         if (listed) {
             db.documentDao().addMissing(listOf(DocumentEntity(uri = inWork, filename = "a.pdf", treeUri = work.toString())))
+        }
+        if (halfway) {
+            db.documentDao().updateStatus(id, DocumentEntity.STATUS_INDEXED)
+            db.pageDao().insert(PageEntity(docId = db.documentDao().getByUri(inWork)!!.id, pageNumber = 0))
         }
 
         library.removeVanishedDocuments(docs, emptySet(), library.foldersInside(docs))
