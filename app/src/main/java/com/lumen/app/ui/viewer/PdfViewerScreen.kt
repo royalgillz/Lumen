@@ -136,6 +136,8 @@ import com.lumen.app.data.fs.ExternalAccessPickerTargets
 import com.lumen.app.data.fs.LumenPdfsFolder
 import com.lumen.app.data.fs.savePdfCopy
 import com.lumen.app.data.pdf.PdfHighlighter
+import com.lumen.app.data.pdf.withMuPdfDocument
+import com.lumen.app.domain.model.DocumentTitles
 import com.lumen.app.domain.usecase.KeepExternalAccessUseCase
 import com.lumen.app.ui.common.quantity
 import com.lumen.app.ui.theme.LocalLumenDarkTheme
@@ -143,6 +145,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import kotlin.math.roundToInt
 
 // A PDF chosen again from the error screen may turn out to be password-protected.
@@ -182,7 +185,6 @@ fun PdfViewerScreen(
     val parsedUriIsValid = remember(uri) { runCatching { Uri.parse(uri) }.getOrNull() != null }
 
     val documentState by viewModel.documentState.collectAsState()
-    val resolvedTitle by viewModel.displayTitle.collectAsState()
     val scrollHorizontal by viewModel.scrollHorizontal.collectAsState()
     val matchPages by viewModel.matchPages.collectAsState()
     val occurrenceOrdinal by viewModel.occurrenceOrdinal.collectAsState()
@@ -278,8 +280,9 @@ fun PdfViewerScreen(
             ) / 255f
         }.getOrDefault(0.5f).coerceIn(0f, 1f)
     }
-    var brightness by remember { mutableFloatStateOf(systemBrightness) }
-    var brightnessTouched by remember { mutableStateOf(false) }
+    // The override lives in the window, which a turned phone makes anew.
+    var brightness by rememberSaveable { mutableFloatStateOf(systemBrightness) }
+    var brightnessTouched by rememberSaveable { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
     var controlsTouchTick by remember { mutableIntStateOf(0) }
     var zoomPercent by remember(uri) { mutableIntStateOf(100) }
@@ -310,9 +313,16 @@ fun PdfViewerScreen(
     // swaps this screen to the new URI at the current page.
     // @spec LIB-REN-007, LIB-REN-008
     val libraryDocument by viewModel.libraryDocument.collectAsState()
+    // Live, so that a new name shows at once.
+    // @spec SEARCH-UI-006
+    val customTitles by libraryViewModel.customTitles.collectAsState()
+    val resolvedTitle = libraryDocument?.takeIf { it.uri == uri }?.let {
+        DocumentTitles.displayTitle(customTitles[it.uri], it.derivedTitle, it.filename)
+    }
     com.lumen.app.ui.library.LibraryDocumentSheetHost(
         viewModel = libraryViewModel,
-        onOpenDocument = { _, _, _ -> },
+        // "Open PDF" is hidden here, so only the bookmarks in the sheet call this.
+        onOpenDocument = { _, _, page -> pdfDocView.value?.jumpToPage(page, animate = true) },
         snackbarHostState = snackbarHostState,
         showOpenAction = false,
         onFileRenamed = { newUri, newFilename ->
@@ -748,7 +758,7 @@ fun PdfViewerScreen(
         when (val state = documentState) {
             is PdfViewerViewModel.DocumentState.Loaded -> {
                 if (state.uri != uri) return@LaunchedEffect
-                v.setRenderer(state.renderer, initialPage)
+                v.setRenderer(state.renderer, initialPage, viewModel.takePosition(uri))
                 v.wordProvider = { page -> viewModel.wordsForPage(page) }
                 v.setScrollHorizontal(scrollHorizontal)
                 pageCount.intValue = state.renderer.pageCount
@@ -972,7 +982,9 @@ fun PdfViewerScreen(
                                             viewModel.noteCurrentPage(uri, currentPage)
                                         }
                                         override fun onSingleTap() {
-                                            showControls = !showControls
+                                            // Under TalkBack a hidden bar cannot be found again.
+                                            // @spec VIEW-PILL-003
+                                            showControls = touchExplorationEnabled || !showControls
                                             offerHidden = !showControls
                                             if (!showControls) {
                                                 showBrightnessSlider = false
@@ -1000,7 +1012,10 @@ fun PdfViewerScreen(
                                         // the auto-hide timer.
                                         // @spec VIEW-PILL-002
                                         override fun onZoomChanged(zoom: Float) {
-                                            zoomPercent = (zoom * 100).roundToInt().coerceAtLeast(1)
+                                            val percent = (zoom * 100).roundToInt().coerceAtLeast(1)
+                                            // The end of a page turn reports the zoom too.
+                                            if (percent == zoomPercent) return
+                                            zoomPercent = percent
                                             showControls = true
                                             controlsTouchTick++
                                         }
@@ -1012,7 +1027,7 @@ fun PdfViewerScreen(
                                     if (state is PdfViewerViewModel.DocumentState.Loaded &&
                                         state.uri == uri
                                     ) {
-                                        v.setRenderer(state.renderer, initialPage)
+                                        v.setRenderer(state.renderer, initialPage, viewModel.takePosition(uri))
                                         v.wordProvider = { page -> viewModel.wordsForPage(page) }
                                         v.setScrollHorizontal(scrollHorizontal)
                                         pageCount.intValue = state.renderer.pageCount
@@ -1020,6 +1035,8 @@ fun PdfViewerScreen(
                                 }
                             },
                             update = { v -> v.setCanvasColors(canvasBackground, canvasDivider) },
+                            // @spec VIEW-SESS-004
+                            onRelease = { v -> viewModel.leftPosition = uri to v.position() },
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -1393,7 +1410,9 @@ fun PdfViewerScreen(
                                 // @spec VIEW-MATCH-008
                                 Text(
                                     text = when {
-                                        occurrenceTotal > 0 -> "${occurrenceOrdinal.coerceAtLeast(1)} / $occurrenceTotal"
+                                        occurrenceTotal > 0 && runningSearch != 0 ->
+                                            "${occurrenceOrdinal.coerceAtLeast(1)} / $occurrenceTotal"
+                                        occurrenceTotal > 0 -> "$occurrenceOrdinal / $occurrenceTotal"
                                         runningSearch != 0 -> "Searching…"
                                         else -> "Found on ${quantity(matchPages.size, "page")}"
                                     },
@@ -1402,7 +1421,8 @@ fun PdfViewerScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(horizontal = 4.dp),
                                 )
-                                val canNavigate = occurrenceTotal > 1 ||
+                                // Ordinal 0: the reader is on a page without a highlight.
+                                val canNavigate = occurrenceTotal > 1 || occurrenceTotal == 1 && occurrenceOrdinal == 0 ||
                                     (occurrenceTotal == 0 && runningSearch == 0 && matchPages.size > 1)
                                 IconButton(
                                     onClick = { stepToMatch { viewModel.prevOccurrence() } },
@@ -1673,6 +1693,10 @@ private fun printPdf(
     }
     val resolver = context.contentResolver
     val adapter = PdfPrintAdapter(filename) { signal ->
+        // Up to Android 15 the print system crashes the app that hands it a PDF it cannot
+        // open, such as one with a password.
+        // @spec VIEW-PRINT-002
+        withMuPdfDocument(context, uri) { } ?: throw IOException("cannot be opened")
         resolver.openAssetFileDescriptor(uri, "r", signal)?.createInputStream()
     }
     try {

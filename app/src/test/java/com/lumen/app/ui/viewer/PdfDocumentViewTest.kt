@@ -19,7 +19,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowChoreographer
 import java.time.Duration
+import androidx.test.core.app.ApplicationProvider
 
 /** Drives the real view with touches; without a renderer the pages stay blank. */
 @RunWith(RobolectricTestRunner::class)
@@ -371,6 +373,102 @@ class PdfDocumentViewTest {
         assertFalse(gliding)
         idle(400)
         assertEquals(0f, v.topOf(2, a4), 1f)
+    }
+
+    // The toolbar slides in during the page turn and makes the view lower.
+    // @spec VIEW-PAGE-008
+    @Test
+    fun resizeDuringAPageTurn_leavesThePageFitted() {
+        val v = view(w = 2000, h = 1000)
+        v.setScrollHorizontal(true)
+        v.showPages(List(5) { a4 })
+        // Otherwise an animation runs to its end at once.
+        ShadowChoreographer.setPaused(true)
+        ShadowChoreographer.setFrameDelay(Duration.ofMillis(15))
+        try {
+            v.jumpToPage(1)
+            idle(60)
+            v.layoutParams = v.layoutParams.apply { height = 800 }
+            idle(60)
+            assertEquals(800, v.height)
+            idle(400)
+        } finally {
+            ShadowChoreographer.reset()
+        }
+        assertEquals(1f, v.currentZoom(), 0.001f)
+        assertEquals(1, v.currentPageIndex())
+    }
+
+    // @spec VIEW-SESS-004
+    @Test
+    fun theNextView_opensWhereTheLastOneWas() {
+        val upright = view()
+        upright.showPages(List(20) { a4 })
+        upright.jumpToPage(5, animate = false)
+        assertEquals("a page as opened needs no place", null, upright.position())
+
+        upright.zoomBy(2f)
+        idle(400)
+        upright.drag(500f to 1500f, 500f to 1300f, 500f to 900f)
+        val left = upright.position()!!
+        assertEquals(2f, left.zoom, 0.01f)
+
+        val turned = view(w = 2000, h = 1000)
+        turned.setRenderer(null, 0, left)
+        assertEquals("a view that is taken away before it has pages", left, turned.position())
+        turned.showPages(List(20) { a4 })
+        val now = turned.position()!!
+        assertEquals(listOf(left.zoom, left.x), listOf(now.zoom, now.x))
+        assertEquals(left.y, now.y, 0.1f)
+        assertEquals(5, turned.currentPageIndex())
+    }
+
+    // On a page taller than the screen the match can be far below the top.
+    // @spec VIEW-SESS-004
+    @Test
+    fun theNextView_opensAtTheMatchTheLastOneShowed() {
+        val tall = List(5) { SizeF(595f, 8000f) }
+        val upright = view()
+        upright.showPages(tall)
+        upright.setHighlights(highlight(2, top = 6000f), 2, 0)
+        assertEquals(2, upright.currentPageIndex())
+
+        val turned = view(w = 2000, h = 1000)
+        turned.setRenderer(null, 2, upright.position())
+        turned.showPages(tall)
+        turned.setHighlights(highlight(2, top = 6000f), 2, 0, allowPan = false)
+        assertEquals(upright.position()!!.y, turned.position()!!.y, 0.5f)
+
+        upright.jumpToPage(3, animate = false)
+        assertEquals("the top of a page needs no place", null, upright.position())
+    }
+
+    // @spec VIEW-SESS-004, VIEW-PAGE-001
+    @Test
+    fun aJumpBeforeTheViewIsLaidOut_winsOverTheOldPlace() {
+        val turned = PdfDocumentView(ApplicationProvider.getApplicationContext())
+        turned.setRenderer(null, 0, PdfDocumentView.Position(false, 2f, 300f, 500f))
+        turned.showPages(List(20) { a4 })
+        turned.jumpToPage(9)
+        turned.layout(0, 0, 1000, 2000)
+        assertEquals(9, turned.currentPageIndex())
+    }
+
+    // A float 40 million pixels down cannot take a step of one pixel.
+    // @spec VIEW-PAGE-009
+    @Test
+    fun aSlowDragDeepInALongDocument_movesThePage() {
+        val v = view()
+        v.showPages(List(5000) { a4 })
+        v.jumpToPage(4900, animate = false)
+        v.zoomBy(5f)
+        idle(400)
+        val before = v.ty
+        val t = SystemClock.uptimeMillis()
+        v.touch(MotionEvent.ACTION_DOWN, 500f, 1000f, t, t)
+        for (i in 1..100) v.touch(MotionEvent.ACTION_MOVE, 500f, 1000f - i * 1.5f, t + i * 10, t)
+        v.touch(MotionEvent.ACTION_CANCEL, 500f, 850f, t + 1010, t)
+        assertEquals(-150f, v.ty - before, 45f)
     }
 
     // @spec VIEW-PAGE-007

@@ -23,6 +23,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
+import java.io.IOException
 import kotlin.math.roundToInt
 
 /**
@@ -59,6 +60,9 @@ class MuPdfPageRenderer private constructor(
                 if (settled) return@withContext true
             }
             @Suppress("UNREACHABLE_CODE") false
+        } catch (_: IOException) {
+            // Closed meanwhile, or the other app stopped answering.
+            false
         } finally {
             latest.close()
         }

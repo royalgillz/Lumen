@@ -72,7 +72,7 @@ internal class PdfPrintAdapter(
                 throw e
             } catch (_: Exception) {
                 if (cancellationSignal?.isCanceled == true) callback.onWriteCancelled()
-                else callback.onWriteFailed("Couldn't read this PDF")
+                else callback.onWriteFailed("Couldn't print this PDF. It may be password-protected or damaged.")
             }
         }
         cancellationSignal?.setOnCancelListener { job.cancel() }

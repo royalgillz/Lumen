@@ -74,7 +74,6 @@ class InDocumentSearchTest {
             saf,
             db.pageDao(),
             db.documentDao(),
-            db.documentTitleDao(),
             db.externalOpenDao(),
             db.bookmarkDao(),
             indexExternal,
@@ -137,6 +136,47 @@ class InDocumentSearchTest {
                 .map { (word, line) -> MuPdfPageRenderer.WordBox(word, RectF(), line) },
         )
         assertTrue(NormalizedMatcher.matchesAllPhrases(text, "\"of international law\""))
+    }
+
+    // The first pages are in the index, the rest is still being read.
+    // @spec VIEW-MATCH-003
+    @Test
+    fun aHalfReadDocument_isNotSearchedInTheIndex() {
+        runBlocking {
+            val doc = db.documentDao().getByUri(uri)!!
+            db.documentDao().update(doc.copy(status = DocumentEntity.STATUS_INDEXING, pageCount = 0))
+        }
+        viewModel.runInDocumentSearch(uri, "walrus")
+        await("the search ends") { viewModel.runningSearch.value == 0 }
+        // The open PDF would be searched instead; there is none here.
+        assertEquals(emptyList<Int>(), viewModel.matchPages.value)
+    }
+
+    // @spec VIEW-SESS-001
+    @Test
+    fun aTappedPage_isFoundHoweverManyPagesMatch() {
+        runBlocking {
+            val doc = db.documentDao().getByUri(uri)!!
+            for (page in 10 until 1300) {
+                val id = db.pageDao().insert(PageEntity(docId = doc.id, pageNumber = page))
+                db.pageTextDao().insert(PageTextEntity(id, "walrus", "walrus"))
+            }
+        }
+        viewModel.runInDocumentSearch(uri, "walrus", preferredPage = 1250)
+        await("the tapped page is active") { viewModel.activePage.value == 1250 }
+        assertEquals(1293, viewModel.matchPages.value.size)
+    }
+
+    // @spec VIEW-MATCH-002
+    @Test
+    fun onAScannedPage_aWordIsFoundAcrossTheEndOfItsLine() {
+        fun box(text: String, line: Int) = NormWord(text, 0f, line * 0.1f, 1f, line * 0.1f + 0.05f)
+        val boxes = listOf(box("more", 0), box("infor-", 0), box("mation", 1), box("pre-", 1), box("war", 1))
+        assertEquals(
+            listOf(listOf("infor-", "mation")),
+            ocrOccurrences(boxes, "information").map { hit -> hit.map { it.text } },
+        )
+        assertEquals("only at the end of a line", emptyList<Any>(), ocrOccurrences(boxes, "prewar"))
     }
 
     // @spec VIEW-MATCH-002

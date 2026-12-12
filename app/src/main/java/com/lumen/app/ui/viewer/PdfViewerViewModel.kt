@@ -10,7 +10,6 @@ import androidx.lifecycle.viewModelScope
 import com.lumen.app.data.db.FtsQuerySanitizer
 import com.lumen.app.data.db.dao.BookmarkDao
 import com.lumen.app.data.db.dao.DocumentDao
-import com.lumen.app.data.db.dao.DocumentTitleDao
 import com.lumen.app.data.db.dao.ExternalOpenDao
 import com.lumen.app.data.db.dao.PageDao
 import com.lumen.app.data.db.entity.BookmarkEntity
@@ -25,7 +24,6 @@ import com.lumen.app.data.pdf.PdfHighlighter
 import com.lumen.app.data.repository.SearchRepository
 import com.lumen.app.data.text.NormalizedMatcher
 import com.lumen.app.di.ApplicationScope
-import com.lumen.app.domain.model.DocumentTitles
 import com.lumen.app.domain.model.ExternalAccessFeature
 import com.lumen.app.domain.usecase.ExternalDocuments
 import com.lumen.app.domain.usecase.IndexExternalDocumentUseCase
@@ -78,7 +76,6 @@ class PdfViewerViewModel @Inject constructor(
     private val safRepository: SafRepository,
     private val pageDao: PageDao,
     private val documentDao: DocumentDao,
-    private val documentTitleDao: DocumentTitleDao,
     private val externalOpenDao: ExternalOpenDao,
     private val bookmarkDao: BookmarkDao,
     private val indexExternalDocument: IndexExternalDocumentUseCase,
@@ -87,12 +84,6 @@ class PdfViewerViewModel @Inject constructor(
     private val saveToLumenPdfsUseCase: SaveToLumenPdfsUseCase,
     @ApplicationScope private val appScope: CoroutineScope,
 ) : AndroidViewModel(application) {
-
-    private companion object {
-        /** Upper bound on the match-page navigation list per in-document search.
-         *  Bounds the page list + lazy compute fan-out, not an up-front scan. */
-        private const val MAX_MATCH_PAGES = 1000
-    }
 
     // ── Document lifecycle ────────────────────────────────────────────────────
 
@@ -112,11 +103,6 @@ class PdfViewerViewModel @Inject constructor(
 
     private val _documentState = MutableStateFlow<DocumentState>(DocumentState.Idle)
     val documentState: StateFlow<DocumentState> = _documentState.asStateFlow()
-
-    // Resolved display title (customTitle > derivedTitle > filename) for the
-    // top bar; null until resolved or when the document has no library row.
-    private val _displayTitle = MutableStateFlow<String?>(null)
-    val displayTitle: StateFlow<String?> = _displayTitle.asStateFlow()
 
     private var openJob: Job? = null
     // Guards every currentRenderer swap: an open job cancelled after the native
@@ -167,6 +153,14 @@ class PdfViewerViewModel @Inject constructor(
     var lastViewedPage: Int = -1
         private set
 
+    /** Zoom and place of the view of the document at `first`, left by a view that was taken
+     *  away. Taken once: a later view of the same document must not go back to it. */
+    // @spec VIEW-SESS-004
+    var leftPosition: Pair<String, PdfDocumentView.Position?>? = null
+
+    fun takePosition(uri: String): PdfDocumentView.Position? =
+        leftPosition?.takeIf { it.first == uri }?.second.also { leftPosition = null }
+
     fun openDocument(uriString: String, password: String? = null, displayName: String = "") {
         if (displayName.isNotBlank()) lastDisplayName = displayName
         openJob?.cancel()
@@ -199,7 +193,6 @@ class PdfViewerViewModel @Inject constructor(
             _externalAccess.value = null
             _redirect.value = null
             _askForSaveFolder.value = false
-            _displayTitle.value = null
         }
         externalDocuments.forgetMove(uriString)
         lastOpenedUri = uriString
@@ -303,25 +296,6 @@ class PdfViewerViewModel @Inject constructor(
                                     }
                                 }
                             }
-                        }
-                    }
-                    // Top-bar title: resolved from the title store by URI; the
-                    // screen falls back to its filename argument (which keeps
-                    // serving file operations) when no row exists.
-                    // @spec SEARCH-UI-006
-                    viewModelScope.launch {
-                        runCatching {
-                            val uriStr = parsedUri.toString()
-                            val doc = documentDao.getByUri(uriStr)
-                            val title = doc?.let {
-                                DocumentTitles.displayTitle(
-                                    documentTitleDao.getTitle(uriStr),
-                                    it.derivedTitle,
-                                    it.filename,
-                                )
-                            }
-                            // Another document may have replaced this one meanwhile.
-                            if (openedUri.value == uriStr) _displayTitle.value = title
                         }
                     }
                 }
@@ -847,7 +821,16 @@ class PdfViewerViewModel @Inject constructor(
         val generation = ++searchGeneration
         _runningSearch.value = generation
         searchJob = viewModelScope.launch(Dispatchers.IO) {
-            val pages = searchRepository.searchPagesInDocument(sanitized, docUri).take(MAX_MATCH_PAGES)
+            // The page count is set once the text of every page is stored; before that the
+            // index would pass off its first pages as the whole document. Read first, so that
+            // an index pass that ends in between does no harm.
+            // @spec VIEW-MATCH-003
+            val doc = runCatching { documentDao.getByUri(docUri) }.getOrNull()
+            val pages = if (doc != null && doc.pageCount > 0) {
+                searchRepository.searchPagesInDocument(sanitized, docUri)
+            } else {
+                emptyList()
+            }
             _pageHighlights.value = emptyMap()
             _occurrenceTotal.value = 0
             _occurrenceOrdinal.value = 0
@@ -855,11 +838,9 @@ class PdfViewerViewModel @Inject constructor(
             _activeRectIndexOnPage.value = -1
             _matchPages.value = pages
             if (pages.isEmpty()) {
-                // The FTS index knows nothing about documents that were never
-                // indexed — opened directly via a VIEW intent (e.g. a mail
-                // attachment), or encrypted/errored at index time. For those, fall
-                // back to scanning the open document's text page by page.
-                val scanned = if (isSearchableInIndex(docUri)) emptyList() else scanOpenDocument(trimmed)
+                // A document that is not or not completely in the index (being read,
+                // failed, encrypted, or not kept): scan the open file's text instead.
+                val scanned = if (doc?.status == DocumentEntity.STATUS_INDEXED) emptyList() else scanOpenDocument(trimmed)
                 ensureActive()
                 if (scanned.isEmpty()) {
                     _runningSearch.compareAndSet(generation, 0)
@@ -869,19 +850,24 @@ class PdfViewerViewModel @Inject constructor(
                 startCountPass(generation)
                 return@launch
             }
-            // Land on the first occurrence at/after the preferred page (wrapping),
-            // so a page that matched in FTS but has no drawable rects is skipped.
+            // Land on the first occurrence at/after the start page (wrapping), so a page
+            // that matched in FTS but has no drawable rects is skipped — unless the reader
+            // tapped that very page.
+            // @spec VIEW-SESS-001
             val startPage = preferredPage?.takeIf { it in pages } ?: pages.first()
             val startIdx = pages.indexOf(startPage)
             var landed = false
             for (off in 0 until pages.size) {
                 val p = pages[(startIdx + off) % pages.size]
                 val n = rectsFor(p).occurrences.size
-                if (n > 0) {
+                if (n > 0 || p == preferredPage) {
                     if (land) _scrollToPage.tryEmit(p)
                     _activePage.value = p
-                    _activeRectIndexOnPage.value =
-                        if (p == startPage) preferredOccurrence.coerceIn(0, n - 1) else 0
+                    _activeRectIndexOnPage.value = when {
+                        n == 0 -> -1
+                        p == startPage -> preferredOccurrence.coerceIn(0, n - 1)
+                        else -> 0
+                    }
                     landed = true
                     break
                 }
@@ -896,13 +882,6 @@ class PdfViewerViewModel @Inject constructor(
             recompute()
             startCountPass(generation)
         }
-    }
-
-    /** A document only trusts the FTS index for search when it finished indexing;
-     *  missing or encrypted/errored documents get the fallback scan. */
-    private suspend fun isSearchableInIndex(docUri: String): Boolean {
-        val doc = runCatching { documentDao.getByUri(docUri) }.getOrNull()
-        return doc != null && doc.status == DocumentEntity.STATUS_INDEXED
     }
 
     /**
@@ -939,7 +918,6 @@ class PdfViewerViewModel @Inject constructor(
                 _activeRectIndexOnPage.value = if (n > 0) 0 else -1
                 recompute()
             }
-            if (found.size >= MAX_MATCH_PAGES) break
         }
         return found
     }
@@ -1291,8 +1269,15 @@ internal fun pageTextOf(words: List<MuPdfPageRenderer.WordBox>): String = buildS
  *  word each, so the matcher reads them joined: a phrase can span several. */
 // @spec VIEW-MATCH-002
 internal fun ocrOccurrences(boxes: List<NormWord>, keyword: String): List<List<NormWord>> {
-    // A space, because a line break would join a box ending in a hyphen with the next.
-    val text = boxes.joinToString("") { it.text + " " }
+    // A line break joins a box ending in a hyphen with the next, so only where the line ends.
+    val lines = TextSelectionModel.assignLineIndices(
+        boxes.map { TextSelectionModel.Box(it.left, it.top, it.right, it.bottom) },
+    )
+    val text = buildString {
+        boxes.forEachIndexed { i, box ->
+            append(box.text).append(if (i < boxes.lastIndex && lines[i + 1] != lines[i]) '\n' else ' ')
+        }
+    }
     val boxAt = boxes.flatMapIndexed { i, box -> List(box.text.length + 1) { i } }
     var lastBox = -1
     return NormalizedMatcher.findMatches(text, keyword)
