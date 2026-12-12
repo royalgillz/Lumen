@@ -6,6 +6,7 @@ import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import com.lumen.app.data.db.FtsQuerySanitizer
 import com.lumen.app.data.db.LumenDatabase
+import com.lumen.app.data.db.entity.BookmarkEntity
 import com.lumen.app.data.db.entity.DocumentEntity
 import com.lumen.app.data.db.entity.PageEntity
 import com.lumen.app.data.db.entity.PageTextEntity
@@ -98,6 +99,25 @@ class SearchRepositoryTest {
         assertEquals(3, relevance.results.first().hitCount)
         assertEquals(200, relevance.results.size)
         assertTrue(relevance.isTruncated)
+    }
+
+    // @spec SEARCH-CNT-003
+    @Test
+    fun aDocumentWithMorePagesThanTheListHolds_countsThemAll() = runBlocking {
+        db.withTransaction {
+            add("long.pdf", *Array(300) { "invoice and once more invoice" })
+            add("noted.pdf", *Array(3) { "a single invoice on this page among a good many other words" })
+            add("other.pdf", *Array(400) { "something else entirely" })
+            db.bookmarkDao().insert(
+                BookmarkEntity(docUri = "content://d/noted.pdf", pageNumber = 0, note = "invoice due", createdAt = 1L)
+            )
+        }
+        val results = search("invoice").results
+        assertEquals(200, results.size)
+        val noted = results.single { it.filename == "noted.pdf" }
+        assertTrue("only its note has room in the list", noted.isNoteMatch)
+        assertEquals(3 to 3, noted.docHitCount to noted.docPageCount)
+        assertEquals(setOf(600 to 300), (results - noted).map { it.docHitCount to it.docPageCount }.toSet())
     }
 
     // @spec SEARCH-RANK-006

@@ -19,13 +19,36 @@ object SnippetBuilder {
      *  text without spaces one "word" is a whole line. */
     private const val MAX_LEAD = 30
 
+    private const val WINDOW_WORDS = 18
+
+    /** How much of a page is read first. */
+    private const val HEAD = 1_000
+
+    /**
+     * The snippet around the first match of [phrases] in [original]. Matching costs time for
+     * every character, and 200 pages wait for it in a search; the first match is mostly near
+     * the top, so the rest of the page is read only when it is not.
+     */
+    // @spec SEARCH-SNIP-006
+    fun of(original: String, phrases: List<List<NormalizedMatcher.Term>>): Snippet {
+        if (original.length > HEAD) {
+            val head = original.take(HEAD).dropLastWhile { !it.isWhitespace() }
+            val spans = NormalizedMatcher.findMatches(head, phrases)
+            // Enough words behind the match that neither the window nor a match in it is cut.
+            if (spans.isNotEmpty() && wordRanges(head).count { it.first > spans[0].first } > 2 * WINDOW_WORDS) {
+                return build(head, spans)
+            }
+        }
+        return build(original, NormalizedMatcher.findMatches(original, phrases))
+    }
+
     /**
      * Windows around the first of [spans] (indices into [original]). With no
      * spans — FTS matched but the matcher found nothing (SEARCH-MATCH-004) —
      * returns a start-of-page window with no highlights; never signals "drop
      * the row".
      */
-    fun build(original: String, spans: List<IntRange>, windowWords: Int = 18): Snippet {
+    fun build(original: String, spans: List<IntRange>, windowWords: Int = WINDOW_WORDS): Snippet {
         val words = wordRanges(original)
         if (words.isEmpty()) return Snippet("", emptyList())
 

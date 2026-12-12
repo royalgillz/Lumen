@@ -26,4 +26,7 @@ data class SearchResult(
     val occurrenceOnPage: Int = 0,
     // Number of query-token hits on the page (0 for filename-only matches).
     val hitCount: Int = 0,
+    // The same for all matching pages of the document, also those the list has no room for.
+    val docHitCount: Int = 0,
+    val docPageCount: Int = 0,
 )

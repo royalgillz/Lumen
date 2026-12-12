@@ -34,15 +34,20 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -98,6 +103,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -159,6 +165,14 @@ fun SearchScreen(
     val query by viewModel.query.collectAsState(Dispatchers.Main.immediate)
     val customTitles by viewModel.customTitles.collectAsState()
     val results by viewModel.results.collectAsState()
+    val shownSearch by viewModel.shownSearch.collectAsState()
+    // What the rows answer. While the next search runs, the field is ahead of them.
+    // @spec SEARCH-UI-025
+    val shownQuery = shownSearch?.first ?: query.trim()
+    // A new search starts at the top; coming back from a PDF or turning the phone does not.
+    // Here and not in the list: a list that appears later would take the place of an old one.
+    // @spec SEARCH-UI-026
+    val listState = rememberSaveable(shownSearch, saver = LazyListState.Saver) { LazyListState() }
     val isSearching by viewModel.isSearching.collectAsState()
     val isTruncated by viewModel.isTruncated.collectAsState()
     val searchFailed by viewModel.searchFailed.collectAsState()
@@ -405,7 +419,8 @@ fun SearchScreen(
                     onClearFilters = { viewModel.filters.value = SearchFilters() },
                 )
                 else -> ResultList(
-                    query = query,
+                    query = shownQuery,
+                    listState = listState,
                     results = results,
                     isTruncated = isTruncated,
                     // @spec LIB-REN-007
@@ -413,14 +428,14 @@ fun SearchScreen(
                         libraryViewModel.showDocumentDetailByUri(result.uri)
                     },
                     onResultClick = { result ->
-                        viewModel.onResultSelected(query.trim())
+                        viewModel.onResultSelected(shownQuery)
                         // Filename and note matches have no in-text occurrence —
                         // opening with a keyword would make the viewer hunt for a
                         // phantom highlight (a note's words may not be on the page).
                         // A note row still opens at the bookmark's page.
                         // @spec SEARCH-NOTE-004
                         val inText = !result.isFilenameMatch && !result.isNoteMatch
-                        val keyword = if (inText) query.trim() else ""
+                        val keyword = if (inText) shownQuery else ""
                         val occurrence = if (inText) result.occurrenceOnPage else 0
                         onResultClick(result.uri, result.pageNumber, result.filename, keyword, occurrence)
                     },
@@ -673,7 +688,12 @@ private sealed interface ResultListEntry {
         override val key: Any get() = result.lineId
     }
 
-    data class ExpandToggle(val docId: Long, val totalPages: Int, val expanded: Boolean) : ResultListEntry {
+    data class ExpandToggle(
+        val docId: Long,
+        val listedPages: Int,
+        val matchingPages: Int,
+        val expanded: Boolean,
+    ) : ResultListEntry {
         override val key: Any get() = "toggle-$docId"
     }
 }
@@ -702,7 +722,9 @@ private fun buildResultEntries(
             entries.add(ResultListEntry.PageRow(page, isLastInCard = !needsToggle && i == visible.lastIndex))
         }
         if (needsToggle) {
-            entries.add(ResultListEntry.ExpandToggle(docId, pages.size, expanded))
+            // A note is a row of its own beside the pages.
+            val matching = pages.maxOf { it.docPageCount } + pages.count { it.isNoteMatch }
+            entries.add(ResultListEntry.ExpandToggle(docId, pages.size, matching, expanded))
         }
     }
     return entries
@@ -711,6 +733,7 @@ private fun buildResultEntries(
 @Composable
 private fun ResultList(
     query: String,
+    listState: LazyListState,
     results: List<SearchResult>,
     isTruncated: Boolean,
     onResultClick: (SearchResult) -> Unit,
@@ -724,7 +747,7 @@ private fun ResultList(
         buildResultEntries(results, expandedDocIds.toSet())
     }
 
-    LazyColumn(modifier = Modifier.fillMaxSize()) {
+    LazyColumn(modifier = Modifier.fillMaxSize(), state = listState) {
         item(key = "results-count") {
             Text(
                 text = label,
@@ -762,7 +785,8 @@ private fun ResultList(
                     )
                     is ResultListEntry.ExpandToggle -> ExpandToggleRow(
                         expanded = entry.expanded,
-                        totalPages = entry.totalPages,
+                        listedPages = entry.listedPages,
+                        matchingPages = entry.matchingPages,
                         onToggle = {
                             expandedDocIds = if (entry.docId in expandedDocIds) {
                                 expandedDocIds - entry.docId
@@ -793,7 +817,8 @@ private fun DocumentGroupHeader(
     onClick: () -> Unit,
 ) {
     val first = group.pages.first()
-    val totalHits = group.pages.sumOf { it.hitCount }
+    // @spec SEARCH-CNT-003
+    val totalHits = group.pages.maxOf { it.docHitCount }
     val matchesLabel = when {
         totalHits == 1 -> "1 match"
         totalHits > 1 -> "$totalHits matches"
@@ -1001,7 +1026,8 @@ private fun PageMatchRow(
 @Composable
 private fun ExpandToggleRow(
     expanded: Boolean,
-    totalPages: Int,
+    listedPages: Int,
+    matchingPages: Int,
     onToggle: () -> Unit,
 ) {
     Surface(
@@ -1018,7 +1044,12 @@ private fun ExpandToggleRow(
                 color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
             )
             Text(
-                text = if (expanded) "Show fewer pages" else "Show all $totalPages pages",
+                // @spec SEARCH-CNT-003
+                text = when {
+                    expanded -> "Show fewer pages"
+                    matchingPages > listedPages -> "Show $listedPages of $matchingPages pages"
+                    else -> "Show all $listedPages pages"
+                },
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.primary,
@@ -1348,37 +1379,37 @@ private fun SearchFilterSheet(
 
             HorizontalDivider()
 
+            // @spec SEARCH-A11Y-001
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .toggleable(filters.ocrOnly, role = Role.Switch) { onFiltersChange(filters.copy(ocrOnly = it)) },
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
+                Column(Modifier.weight(1f)) {
                     Text("OCR results only", style = MaterialTheme.typography.bodyMedium)
                     Text("Show only scanned pages", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                Switch(
-                    checked = filters.ocrOnly,
-                    onCheckedChange = { onFiltersChange(filters.copy(ocrOnly = it)) },
-                )
+                Switch(checked = filters.ocrOnly, onCheckedChange = null)
             }
 
             HorizontalDivider()
 
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Sort by", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 SortOrder.entries.forEach { order ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onFiltersChange(filters.copy(sortOrder = order)) }
-                            .padding(vertical = 4.dp),
+                            .heightIn(min = 48.dp)
+                            .selectable(filters.sortOrder == order, role = Role.RadioButton) {
+                                onFiltersChange(filters.copy(sortOrder = order))
+                            },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        RadioButton(
-                            selected = filters.sortOrder == order,
-                            onClick = { onFiltersChange(filters.copy(sortOrder = order)) },
-                        )
+                        RadioButton(selected = filters.sortOrder == order, onClick = null)
+                        Spacer(Modifier.width(12.dp))
                         Text(order.displayName, style = MaterialTheme.typography.bodyMedium)
                     }
                 }

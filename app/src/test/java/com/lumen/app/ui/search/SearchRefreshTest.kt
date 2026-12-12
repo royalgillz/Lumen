@@ -146,6 +146,18 @@ class SearchRefreshTest {
         assertFalse("the list never went back to loading", loading.drop(1).contains(true))
     }
 
+    // The rows on screen are still the old ones while the next search runs.
+    // @spec SEARCH-UI-025
+    @Test
+    fun theRowsKeepTheWordsTheyWereFoundWith() {
+        screen.launch { viewModel.results.collect {} }
+        viewModel.query.value = "walrus"
+        await("the search has run") { viewModel.shownSearch.value?.first == "walrus" }
+        viewModel.query.value = "walrus tusk"
+        assertEquals("walrus", viewModel.shownSearch.value?.first)
+        await("then the next") { viewModel.shownSearch.value?.first == "walrus tusk" }
+    }
+
     // @spec SEARCH-UI-016
     @Test
     fun theIndexersOwnBookkeeping_doesNotRepeatTheSearch() {

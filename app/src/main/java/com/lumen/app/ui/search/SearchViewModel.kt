@@ -102,7 +102,8 @@ class SearchViewModel @Inject constructor(
     val searchFailed: StateFlow<Boolean> = _searchFailed
 
     // The search the shown results answer; the background refresh runs it again.
-    private var shownSearch: Triple<String, SearchFilters, ScorerVariant>? = null
+    private val _shownSearch = MutableStateFlow<Triple<String, SearchFilters, ScorerVariant>?>(null)
+    val shownSearch: StateFlow<Triple<String, SearchFilters, ScorerVariant>?> = _shownSearch
 
     // Null until the first DB emission, so the UI can distinguish "still loading"
     // from a genuinely empty library and not flash the "Nothing indexed" state.
@@ -322,7 +323,7 @@ class SearchViewModel @Inject constructor(
             .debounce(200)
             .mapLatest { search -> search to runSearch(search) }
             .onEach { (search, outcome) ->
-                shownSearch = search
+                _shownSearch.value = search
                 show(outcome)
                 _isSearching.value = false
             }
@@ -399,9 +400,9 @@ class SearchViewModel @Inject constructor(
     // @spec SEARCH-UI-016
     private suspend fun refreshResults() {
         _isSearching.first { !it }
-        val search = shownSearch ?: return
+        val search = _shownSearch.value ?: return
         val outcome = runSearch(search)
-        if (outcome is SearchOutcome.Success && search === shownSearch && !_isSearching.value) show(outcome)
+        if (outcome is SearchOutcome.Success && search === _shownSearch.value && !_isSearching.value) show(outcome)
     }
 
     fun onResultSelected(q: String) {

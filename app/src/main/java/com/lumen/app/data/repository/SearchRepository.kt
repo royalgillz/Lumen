@@ -22,6 +22,9 @@ import com.lumen.app.domain.model.SortOrder
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 
 @Singleton
@@ -150,6 +153,9 @@ class SearchRepository @Inject constructor(
                 )
         }
         val contentShown = contentSorted.take(RESULT_LIMIT)
+        // @spec SEARCH-CNT-003
+        val hitsAndPages = contentHits.groupingBy { it.document.id }
+            .fold(0 to 0) { (hits, pages), hit -> hits + hit.rank.rawHits to pages + 1 }
 
         // Filename search complements content search. Skip when OCR-only filter is
         // active. Token matching runs in Kotlin because SQLite's lower() is
@@ -246,6 +252,9 @@ class SearchRepository @Inject constructor(
                     isOcr = false,
                     folderName = treeUriToFolderName(row.treeUri, row.docUri),
                     isNoteMatch = true,
+                    // The text of the document may match too, below the pages listed here.
+                    docHitCount = hitsAndPages[row.docId]?.first ?: 0,
+                    docPageCount = hitsAndPages[row.docId]?.second ?: 0,
                 )
             })
             addAll(contentShown.map { (page, document, rank) ->
@@ -269,6 +278,8 @@ class SearchRepository @Inject constructor(
                     // reliably (a line with two hits is one FTS row).
                     occurrenceOnPage = 0,
                     hitCount = rank.rawHits,
+                    docHitCount = hitsAndPages.getValue(document.id).first,
+                    docPageCount = hitsAndPages.getValue(document.id).second,
                 )
             })
             addAll(filenameRows.drop(FILENAME_LEAD_LIMIT))
@@ -295,15 +306,20 @@ class SearchRepository @Inject constructor(
         val pageIds = results.filter { !it.isFilenameMatch && !it.isNoteMatch }.map { it.lineId }
         if (pageIds.isEmpty()) return results
         val textById = pageTextDao.textsForPages(pageIds).associate { it.pageId to it.text }
-        return results.map { result ->
-            val text = if (result.isFilenameMatch || result.isNoteMatch) null else textById[result.lineId]
-            if (text == null) {
-                result
-            } else {
-                val spans = NormalizedMatcher.findMatches(text, rawQuery)
-                val snippet = SnippetBuilder.build(text, spans)
-                result.copy(snippet = snippet.text, snippetHighlights = snippet.highlights)
-            }
+        val phrases = NormalizedMatcher.phrasesOf(rawQuery)
+        // Side by side: a common word fills the list, and the results wait for all of it.
+        return coroutineScope {
+            results.map { result ->
+                async {
+                    val text = if (result.isFilenameMatch || result.isNoteMatch) null else textById[result.lineId]
+                    if (text == null) {
+                        result
+                    } else {
+                        val snippet = SnippetBuilder.of(text, phrases)
+                        result.copy(snippet = snippet.text, snippetHighlights = snippet.highlights)
+                    }
+                }
+            }.awaitAll()
         }
     }
 

@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.random.Random
 
 class SnippetBuilderTest {
 
@@ -185,5 +186,24 @@ class SnippetBuilderTest {
         val snippet = SnippetBuilder.build(words, emptyList())
         assertTrue(snippet.text.startsWith("word1 "))
         assertTrue(snippet.highlights.isEmpty())
+    }
+
+    // @spec SEARCH-SNIP-006
+    @Test
+    fun readingOnlyTheTopOfAPage_givesTheSameSnippet() {
+        val random = Random(7)
+        val words = listOf(
+            "invoice", "in-\nvoice", "Invoices", "2019–2024", "R&D", "total", "amount\tdue", "l'été", "合同签订日期", "\n", "C++",
+        ) + List(40) { "word$it" }
+        val queries = listOf("invoice", "\"total invoice\"", "invoice total", "2024", "R&D", "ete", "合同", "word7 word8", "nothing", "C++")
+        var short = 0
+        repeat(3_000) {
+            val from = random.nextInt(words.size)
+            val text = List(random.nextInt(20, 700)) { words[random.nextInt(minOf(from, words.size - 10), words.size)] }.joinToString(" ")
+            val phrases = NormalizedMatcher.phrasesOf(queries[random.nextInt(queries.size)])
+            assertEquals(SnippetBuilder.build(text, NormalizedMatcher.findMatches(text, phrases)), SnippetBuilder.of(text, phrases))
+            if (text.length < 1_000) short++
+        }
+        assertTrue("$short", short in 100..2_000)
     }
 }
