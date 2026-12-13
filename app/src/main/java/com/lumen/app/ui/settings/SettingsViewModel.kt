@@ -11,11 +11,13 @@ import androidx.work.WorkManager
 import androidx.work.await
 import com.lumen.app.data.db.dao.DocumentDao
 import com.lumen.app.data.db.dao.ExternalOpenDao
+import com.lumen.app.data.fs.PdfScanner
 import com.lumen.app.data.fs.SafRepository
 import com.lumen.app.data.repository.LibraryRepository
 import com.lumen.app.di.ApplicationScope
 import com.lumen.app.domain.model.ExternalOpensGate
 import com.lumen.app.domain.model.ScorerVariant
+import com.lumen.app.ui.library.UNREADABLE_FOLDER
 import com.lumen.app.ui.library.alreadyIncludedMessage
 import com.lumen.app.ui.navigation.NavLayoutMode
 import com.lumen.app.ui.theme.ThemeMode
@@ -25,11 +27,13 @@ import com.lumen.app.worker.IndexWorker
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
@@ -47,6 +51,7 @@ class SettingsViewModel @Inject constructor(
     private val removeFolderUseCase: RemoveFolderUseCase,
     private val workManager: WorkManager,
     private val safRepository: SafRepository,
+    private val pdfScanner: PdfScanner,
     @ApplicationScope private val appScope: CoroutineScope,
 ) : ViewModel() {
 
@@ -170,13 +175,20 @@ class SettingsViewModel @Inject constructor(
         appScope.launch { removeFolderUseCase(treeUri) }
     }
 
+    // @spec LIB-IDX-016
     fun reindexFolder(treeUri: Uri) {
-        workManager.enqueueUniqueWork(
-            "index_$treeUri",
-            ExistingWorkPolicy.REPLACE,
-            // force = true so re-index actually re-processes already-indexed docs,
-            // not just new/changed ones.
-            IndexWorker.buildRequest(treeUri, force = true),
-        )
+        appScope.launch {
+            if (!withContext(Dispatchers.IO) { pdfScanner.canScan(treeUri) }) {
+                _notice.value = UNREADABLE_FOLDER
+                return@launch
+            }
+            workManager.enqueueUniqueWork(
+                "index_$treeUri",
+                ExistingWorkPolicy.REPLACE,
+                // force = true so re-index actually re-processes already-indexed docs,
+                // not just new/changed ones.
+                IndexWorker.buildRequest(treeUri, force = true),
+            )
+        }
     }
 }

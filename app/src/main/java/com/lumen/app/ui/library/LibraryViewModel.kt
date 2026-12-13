@@ -4,7 +4,6 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.work.ExistingWorkPolicy
-import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.lumen.app.data.db.dao.BookmarkDao
 import com.lumen.app.data.db.dao.DocumentDao
@@ -16,6 +15,7 @@ import com.lumen.app.data.db.entity.BookmarkEntity
 import com.lumen.app.data.db.entity.DocumentEntity
 import com.lumen.app.data.db.entity.DocumentTitleEntity
 import com.lumen.app.data.db.entity.ExternalOpenEntity
+import com.lumen.app.data.fs.PdfScanner
 import com.lumen.app.data.fs.SafRepository
 import com.lumen.app.data.repository.LibraryRepository
 import com.lumen.app.di.ApplicationScope
@@ -27,6 +27,7 @@ import com.lumen.app.ui.common.folderDisplayName
 import com.lumen.app.worker.IndexWorker
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -39,6 +40,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 @HiltViewModel
@@ -54,6 +56,7 @@ class LibraryViewModel @Inject constructor(
     private val renameDocumentFileUseCase: RenameDocumentFileUseCase,
     private val externalDocuments: ExternalDocuments,
     private val indexLibrary: IndexLibraryUseCase,
+    private val pdfScanner: PdfScanner,
     externalOpenDao: ExternalOpenDao,
     @ApplicationScope private val appScope: CoroutineScope,
 ) : ViewModel() {
@@ -128,13 +131,20 @@ class LibraryViewModel @Inject constructor(
         appScope.launch { indexLibrary(ExistingWorkPolicy.REPLACE) }
     }
 
+    // @spec LIB-IDX-016
     fun reindexFolder(treeUri: String) {
         val parsed = treeUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) } ?: return
-        workManager.enqueueUniqueWork(
-            "index_$parsed",
-            ExistingWorkPolicy.REPLACE,
-            IndexWorker.buildRequest(parsed, force = true),
-        )
+        appScope.launch {
+            if (!withContext(Dispatchers.IO) { pdfScanner.canScan(parsed) }) {
+                _notice.value = UNREADABLE_FOLDER
+                return@launch
+            }
+            workManager.enqueueUniqueWork(
+                "index_$parsed",
+                ExistingWorkPolicy.REPLACE,
+                IndexWorker.buildRequest(parsed, force = true),
+            )
+        }
     }
 
     /** "Index now" on an empty library: reads every folder. */
@@ -321,17 +331,20 @@ class LibraryViewModel @Inject constructor(
 
     // @spec LIB-IDX-010, LIB-IDX-016
     fun retryDocument(doc: DocumentEntity) {
-        viewModelScope.launch {
+        appScope.launch {
             val folder = doc.treeUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
             val (name, request) = when {
-                folder != null && libraryRepository.hasPermissionFor(folder) ->
+                folder != null && libraryRepository.hasPermissionFor(folder) &&
+                    withContext(Dispatchers.IO) { pdfScanner.canScan(folder) } ->
                     "index_$folder" to IndexWorker.buildRequest(folder, force = true, onlyDocUri = doc.uri)
                 doc.ephemeralExpiresAt != null && safRepository.mayRead(Uri.parse(doc.uri)) ->
                     "index_external_${doc.uri}" to
                         IndexWorker.buildExternalRequest(Uri.parse(doc.uri), doc.filename, force = true)
                 // Nothing could read it again, so it keeps what it has.
                 else -> {
-                    _notice.value = "Lumen can't read this file now. Add its folder again, then try once more."
+                    _notice.value = if (folder != null) UNREADABLE_FOLDER else {
+                        "Lumen can't read this file any more. Open it again from the app it came from."
+                    }
                     return@launch
                 }
             }
@@ -345,6 +358,9 @@ class LibraryViewModel @Inject constructor(
         }
     }
 }
+
+internal const val UNREADABLE_FOLDER =
+    "Lumen can't read this folder now. Reinsert its SD card or add it again."
 
 internal fun alreadyIncludedMessage(folder: Uri, parent: Uri): String =
     "“${folderDisplayName(folder)}” is already in your library, inside “${folderDisplayName(parent)}”."

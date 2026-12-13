@@ -38,6 +38,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.io.FileNotFoundException
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 @HiltWorker
 class IndexWorker @AssistedInject constructor(
@@ -105,11 +106,14 @@ class IndexWorker @AssistedInject constructor(
         }
         // @spec LIB-REN-015 — finish interrupted two-step case renames first, so
         // the loop and the vanished-cleanup `seen` set hold the final URIs.
-        val pdfs = scanned.map { recoverInterruptedCaseRename(it) }
+        val pdfs = scanned.files.map { recoverInterruptedCaseRename(it) }
 
         // Before the reading, so that files deleted from the phone leave the index
         // even when a long pass is stopped.
-        libraryRepository.removeVanishedDocuments(folderUri, pdfs.map { it.uri.toString() }.toSet(), nested, listedAt)
+        // @spec LIB-IDX-022
+        if (scanned.complete) {
+            libraryRepository.removeVanishedDocuments(folderUri, pdfs.map { it.uri.toString() }.toSet(), nested, listedAt)
+        }
 
         val rows = documentDao.getByTreeUri(folderUri.toString()).associateBy { it.uri }
         val todo = pdfs.filter { needsIndexing(rows[it.uri.toString()], it, redoBefore(it.uri.toString())) }
@@ -436,7 +440,9 @@ class IndexWorker @AssistedInject constructor(
  *  Providers that never populate COLUMN_LAST_MODIFIED report 0 — trusting
  *  0 == 0 would skip modified files forever, so a zero falls back to size
  *  equality. Same-size edits then slip through until the next forced re-index;
- *  re-extracting every file on every scan would cost far more than that misses. */
+ *  re-extracting every file on every scan would cost far more than that misses.
+ *  A FAT32 card stores local time, so a new time zone moves every file on it by
+ *  whole quarter hours. */
 // @spec LIB-IDX-003
 internal fun sameFileContents(
     existingLastModified: Long,
@@ -445,7 +451,9 @@ internal fun sameFileContents(
     scannedSize: Long,
 ): Boolean =
     if (scannedLastModified > 0) {
-        existingLastModified == scannedLastModified
+        val moved = abs(existingLastModified - scannedLastModified)
+        moved == 0L || existingLastModified > 0 && scannedSize > 0 && existingSize == scannedSize &&
+            moved <= TimeUnit.HOURS.toMillis(26) && moved % TimeUnit.MINUTES.toMillis(15) == 0L
     } else {
         scannedSize > 0 && existingSize == scannedSize
     }

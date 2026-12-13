@@ -110,7 +110,10 @@ class LibraryRepository @Inject constructor(
         documentDao.idUrisByTreeUri(folderUri.toString()).filter { it.uri !in seen }.forEach { row ->
             ownerOf(row.uri, nested)?.let { moveUserData(row.uri, it) }
             // Unless the row itself became the owner's copy, or was saved after the listing.
-            val gone = documentDao.getById(row.id)?.let { it.uri == row.uri && it.addedAt < listedAt }
+            // A time in the future comes from a clock that was wrong.
+            val gone = documentDao.getById(row.id)?.let {
+                it.uri == row.uri && it.addedAt !in listedAt..System.currentTimeMillis()
+            }
             if (gone == true) documentDao.delete(row.id)
         }
     }

@@ -138,7 +138,7 @@ class ExternalDocumentsTest {
     private fun viewer() = PdfViewerViewModel(
         context as Application, PdfHighlighter(context),
         SearchRepository(db.pageTextDao(), db.documentDao(), db.bookmarkDao(), Dispatchers.Default),
-        saf, db.pageDao(), db.documentDao(), db.documentTitleDao(), db.externalOpenDao(), db.bookmarkDao(),
+        saf, db.pageDao(), db.documentDao(), db.externalOpenDao(), db.bookmarkDao(),
         IndexExternalDocumentUseCase(work.workManager, db.documentDao()), keep, external,
         SaveToLumenPdfsUseCase(
             context, saf, LibraryRepository(saf, db.documentDao()), external, db.renameDao(),

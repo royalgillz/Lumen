@@ -127,6 +127,19 @@ class LibraryRepositoryTest {
         assertNull(db.documentDao().getByUri(inDocs))
     }
 
+    // The phone's date was ahead when the file was added.
+    // @spec LIB-IDX-023
+    @Test
+    fun aDocumentAddedInTheFuture_canStillGo() = runBlocking {
+        library.addFolder(docs)
+        val now = System.currentTimeMillis()
+        db.documentDao().upsert(
+            DocumentEntity(uri = inDocs, filename = "a.pdf", treeUri = docs.toString(), addedAt = now + 86_400_000)
+        )
+        library.removeVanishedDocuments(docs, emptySet(), emptyList(), listedAt = now)
+        assertNull(db.documentDao().getByUri(inDocs))
+    }
+
     // @spec LIB-DUP-003
     @Test
     fun documentANewInnerFolderHasNotReadYet_movesThereWithItsText() = movesWithItsText(listed = false)

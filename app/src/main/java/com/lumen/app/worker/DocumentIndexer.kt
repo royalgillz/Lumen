@@ -300,7 +300,9 @@ class DocumentIndexer internal constructor(
 // @spec LIB-IDX-003, LIB-IDX-010
 internal fun needsIndexing(existing: DocumentEntity?, file: PdfFile, redoBefore: Long): Boolean = when {
     existing == null || !existing.hasContentsOf(file) -> true
-    existing.status == DocumentEntity.STATUS_INDEXED -> (existing.indexedAt ?: 0L) < redoBefore
+    // A time in the future comes from a clock that was wrong.
+    existing.status == DocumentEntity.STATUS_INDEXED ->
+        redoBefore > 0 && (existing.indexedAt ?: 0L) !in redoBefore..System.currentTimeMillis()
     existing.status == DocumentEntity.STATUS_ERROR -> existing.indexAttempts < DocumentIndexer.MAX_ATTEMPTS
     else -> true
 }

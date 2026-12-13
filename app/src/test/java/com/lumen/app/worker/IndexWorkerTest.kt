@@ -6,6 +6,7 @@ import android.content.Context
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
@@ -93,6 +94,8 @@ class IndexWorkerTest {
     @After
     fun close() {
         FakeFolder.unplugged = false
+        FakeFolder.signedOut = false
+        FakeFolder.emptied = false
         db.close()
     }
 
@@ -108,6 +111,21 @@ class IndexWorkerTest {
 
         assertEquals(listOf(a), read)
         assertEquals(DocumentEntity.STATUS_INDEXED, status(a))
+    }
+
+    // A folder on the network that is signed out lists nothing, which is not "all deleted".
+    // @spec LIB-IDX-022
+    @Test
+    fun aFolderThatCouldNotBeListedCompletely_losesNothing() {
+        run(IndexWorker.buildRequest(folder))
+        FakeFolder.signedOut = true
+        run(IndexWorker.buildRequest(folder))
+        assertEquals(setOf(a, b, c), uris())
+
+        FakeFolder.signedOut = false
+        FakeFolder.emptied = true
+        run(IndexWorker.buildRequest(folder))
+        assertEquals("a complete listing clears", emptySet<String>(), uris())
     }
 
     // After a failure Android lets a pass wait, for hours at worst.
@@ -342,6 +360,8 @@ class IndexWorkerTest {
                     Document.COLUMN_LAST_MODIFIED, Document.COLUMN_SIZE,
                 )
             )
+            if (signedOut) cursor.extras = Bundle().apply { putString(DocumentsContract.EXTRA_ERROR, "Signed out") }
+            if (signedOut || emptied) return cursor
             when (DocumentsContract.getDocumentId(uri)) {
                 "vol:Docs" -> {
                     cursor.addRow(arrayOf<Any>("vol:Docs/a.pdf", "a.pdf", "application/pdf", 1L, 1L))
@@ -366,6 +386,8 @@ class IndexWorkerTest {
 
         companion object {
             var unplugged = false
+            var signedOut = false
+            var emptied = false
         }
     }
 

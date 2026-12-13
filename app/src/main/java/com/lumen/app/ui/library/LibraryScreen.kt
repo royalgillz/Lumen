@@ -36,6 +36,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import android.widget.Toast
@@ -96,6 +97,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -375,16 +380,21 @@ internal fun IndexHealthCard(
     var expanded by rememberSaveable { mutableStateOf(false) }
 
     Surface(
-        onClick = { expanded = !expanded },
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp),
         shape = RoundedCornerShape(12.dp),
         tonalElevation = 1.dp,
     ) {
-        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+        // Only the summary opens and closes the card: a card that is one big button is
+        // read out as one, with everything in it.
+        // @spec LIB-HLTH-007
+        Column {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
@@ -420,12 +430,14 @@ internal fun IndexHealthCard(
                 )
             }
 
-            if (expanded) {
+            if (expanded) Column(Modifier.padding(start = 14.dp, end = 14.dp, bottom = 12.dp)) {
                 // Collected only here: the query reads every page row again on each
                 // write while PDFs are being indexed.
                 // @spec LIB-HLTH-003
                 val stats by folderStats.collectAsState()
                 stats.forEach { stat ->
+                    val folder = stat.treeUri.takeIf { it.isNotBlank() }
+                        ?.let { folderDisplayName(Uri.parse(it)) } ?: "Documents"
                     Spacer(Modifier.height(10.dp))
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Spacer(Modifier.height(10.dp))
@@ -442,8 +454,7 @@ internal fun IndexHealthCard(
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = stat.treeUri.takeIf { it.isNotBlank() }
-                                    ?.let { folderDisplayName(Uri.parse(it)) } ?: "Documents",
+                                text = folder,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -454,14 +465,34 @@ internal fun IndexHealthCard(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        TextButton(onClick = { onReindexFolder(stat.treeUri) }) {
+                        TextButton(
+                            onClick = { onReindexFolder(stat.treeUri) },
+                            modifier = Modifier.semantics { contentDescription = "Re-index $folder" },
+                        ) {
                             Text("Re-index", fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
 
                 // @spec LIB-HLTH-004
+                // With large text the button beside a file name would leave it no room.
+                val largeText = LocalDensity.current.fontScale >= 1.3f
                 (encrypted + errored).forEach { doc ->
+                    val locked = doc.status == DocumentEntity.STATUS_ENCRYPTED
+                    val action = @Composable {
+                        TextButton(
+                            onClick = { if (locked) onOpenDocument(doc) else onRetryDocument(doc) },
+                            modifier = Modifier.semantics {
+                                contentDescription = if (locked) "Enter password for ${doc.filename}" else "Retry ${doc.filename}"
+                            },
+                        ) {
+                            Text(
+                                if (locked) "Enter password" else "Retry",
+                                color = MaterialTheme.colorScheme.secondary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
                     Spacer(Modifier.height(10.dp))
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Spacer(Modifier.height(10.dp))
@@ -471,7 +502,7 @@ internal fun IndexHealthCard(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Icon(
-                            imageVector = if (doc.status == DocumentEntity.STATUS_ENCRYPTED) Icons.Default.Lock else Icons.Default.Warning,
+                            imageVector = if (locked) Icons.Default.Lock else Icons.Default.Warning,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.secondary,
                             modifier = Modifier.size(18.dp),
@@ -481,11 +512,11 @@ internal fun IndexHealthCard(
                                 text = doc.filename,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = if (doc.status == DocumentEntity.STATUS_ENCRYPTED) {
+                                text = if (locked) {
                                     "Password-protected. You can open it, but not search inside it."
                                 } else {
                                     "Indexing failed"
@@ -494,16 +525,9 @@ internal fun IndexHealthCard(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        if (doc.status == DocumentEntity.STATUS_ENCRYPTED) {
-                            TextButton(onClick = { onOpenDocument(doc) }) {
-                                Text("Enter password", color = MaterialTheme.colorScheme.secondary, fontWeight = FontWeight.SemiBold)
-                            }
-                        } else {
-                            TextButton(onClick = { onRetryDocument(doc) }) {
-                                Text("Retry", color = MaterialTheme.colorScheme.secondary, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
+                        if (!largeText) action()
                     }
+                    if (largeText) action()
                 }
             }
         }
@@ -1185,7 +1209,8 @@ internal fun RenameDocumentDialog(
         onDismissRequest = { if (fileRename?.inFlight != true) onDismiss() },
         title = { Text("Rename document") },
         text = {
-            Column {
+            // @spec LIB-REN-017
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 OutlinedTextField(
                     value = input,
                     onValueChange = { input = it.take(120) },
@@ -1193,10 +1218,18 @@ internal fun RenameDocumentDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (fileRename != null) {
+                    // Always free to go back to the Lumen-only rename.
+                    // @spec LIB-REN-016
+                    val canToggle = !fileRename.inFlight && (
+                        renameFile ||
+                            gate !is LibraryViewModel.FileRenameGate.Unsupported &&
+                            gate !is LibraryViewModel.FileRenameGate.IndexingRunning
+                        )
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 8.dp),
+                            .padding(top = 8.dp)
+                            .toggleable(renameFile, enabled = canToggle, role = Role.Switch) { renameFile = it },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
@@ -1206,14 +1239,8 @@ internal fun RenameDocumentDialog(
                         )
                         Switch(
                             checked = renameFile,
-                            onCheckedChange = { renameFile = it },
-                            // Always free to go back to the Lumen-only rename.
-                            // @spec LIB-REN-016
-                            enabled = !fileRename.inFlight && (
-                                renameFile ||
-                                    gate !is LibraryViewModel.FileRenameGate.Unsupported &&
-                                    gate !is LibraryViewModel.FileRenameGate.IndexingRunning
-                                ),
+                            onCheckedChange = null,
+                            enabled = canToggle,
                         )
                     }
                 }
@@ -1227,8 +1254,13 @@ internal fun RenameDocumentDialog(
                     }
                     else -> when (gate) {
                         null -> "Checking folder access…"
+                        // @spec LIB-REN-017
                         is LibraryViewModel.FileRenameGate.Ready ->
-                            "Renames the actual PDF on your phone."
+                            if (renameTargetFilename(input) == null) {
+                                "A file name can't be empty or contain / or \\."
+                            } else {
+                                "Renames the actual PDF on your phone."
+                            }
                         is LibraryViewModel.FileRenameGate.NeedsWriteGrant ->
                             "Lumen has read-only access to this folder — re-grant access to rename the file."
                         is LibraryViewModel.FileRenameGate.IndexingRunning ->
@@ -1570,6 +1602,8 @@ internal fun LazyListScope.libraryDocumentsItems(
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onBackground,
+                // Large text wraps instead of pushing the buttons off the screen.
+                modifier = Modifier.weight(1f),
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box {

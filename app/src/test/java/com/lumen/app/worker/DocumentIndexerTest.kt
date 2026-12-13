@@ -250,6 +250,18 @@ class DocumentIndexerTest {
         assertEquals(listOf(0, 2, 0), pages().map { it.ocrState })
     }
 
+    // The phone's date was ahead when the file was read.
+    // @spec LIB-IDX-023
+    @Test
+    fun aDocumentReadInTheFuture_isReadAgainOnRequestOnly() {
+        text = listOf("a walrus")
+        index()
+        val ahead = doc().copy(indexedAt = System.currentTimeMillis() + 86_400_000)
+        assertTrue(!needsIndexing(ahead, file, redoBefore = 0L))
+        assertTrue(needsIndexing(ahead, file, redoBefore = System.currentTimeMillis()))
+        assertTrue("once per request", !needsIndexing(doc(), file, redoBefore = doc().indexedAt!!))
+    }
+
     // @spec LIB-IDX-008, LIB-IDX-010
     @Test
     fun whenNoPageCanBeRead_itIsAnError_andRetryReadsThemAgain() {

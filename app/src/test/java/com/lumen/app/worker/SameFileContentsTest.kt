@@ -70,4 +70,16 @@ class SameFileContentsTest {
             )
         )
     }
+
+    // A FAT32 card stores local time: after a change of time zone every file on it moves.
+    @Test
+    fun movedByAWholeHour_isUnchanged_unlessTheSizeDiffers() {
+        val hour = 3_600_000L
+        fun same(moved: Long, size: Long) = sameFileContents(100 * hour, 10L, 100 * hour + moved, size)
+        assertTrue(same(hour, 10L))
+        assertTrue(same(-hour * 11 / 2, 10L))
+        assertFalse("another size", same(hour, 11L))
+        assertFalse("not a time zone", same(hour + 2_000, 10L))
+        assertFalse("too far", same(27 * hour, 10L))
+    }
 }

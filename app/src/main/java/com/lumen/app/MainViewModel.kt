@@ -145,7 +145,8 @@ class MainViewModel @Inject constructor(
     fun rescanIfDue() {
         viewModelScope.launch(logFailure) {
             val lastRescan = safRepository.lastAutoRescanAt.first()
-            if (System.currentTimeMillis() - lastRescan > AUTO_RESCAN_INTERVAL_MS) {
+            // A time in the future comes from a clock that was wrong.
+            if (System.currentTimeMillis() - lastRescan !in 0..AUTO_RESCAN_INTERVAL_MS) {
                 indexLibraryUseCase()
                 safRepository.setLastAutoRescanAt(System.currentTimeMillis())
             }
