@@ -140,6 +140,7 @@ import com.lumen.app.data.pdf.withMuPdfDocument
 import com.lumen.app.domain.model.DocumentTitles
 import com.lumen.app.domain.usecase.KeepExternalAccessUseCase
 import com.lumen.app.ui.common.quantity
+import com.lumen.app.ui.common.rememberTextFieldValue
 import com.lumen.app.ui.theme.LocalLumenDarkTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -869,9 +870,13 @@ fun PdfViewerScreen(
             onDismissRequest = { noteDialogBookmarkId = null },
             title = { Text("Bookmark note") },
             text = {
+                var fieldValue by rememberTextFieldValue(noteDialogText)
                 TextField(
-                    value = noteDialogText,
-                    onValueChange = { noteDialogText = it },
+                    value = fieldValue,
+                    onValueChange = {
+                        fieldValue = it
+                        noteDialogText = it.text
+                    },
                     label = { Text("Note (optional)") },
                     singleLine = true,
                 )
@@ -1386,10 +1391,12 @@ fun PdfViewerScreen(
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            var fieldValue by rememberTextFieldValue(viewerSearchText)
                             TextField(
-                                value = viewerSearchText,
+                                value = fieldValue,
                                 onValueChange = {
-                                    viewerSearchText = it
+                                    fieldValue = it
+                                    viewerSearchText = it.text
                                     controlsTouchTick++
                                 },
                                 modifier = Modifier.weight(1f),

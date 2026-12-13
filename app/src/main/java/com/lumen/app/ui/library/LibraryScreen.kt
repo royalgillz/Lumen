@@ -122,6 +122,7 @@ import com.lumen.app.ui.common.folderDisplayName
 import com.lumen.app.ui.common.lastPageFor
 import com.lumen.app.ui.common.quantity
 import com.lumen.app.ui.common.readingProgressLabel
+import com.lumen.app.ui.common.rememberTextFieldValue
 import com.lumen.app.ui.search.ExternalRecentRow
 import com.lumen.app.data.fs.renameTargetFilename
 import com.lumen.app.domain.usecase.RenameDocumentFileUseCase
@@ -1211,9 +1212,13 @@ internal fun RenameDocumentDialog(
         text = {
             // @spec LIB-REN-017
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                var fieldValue by rememberTextFieldValue(input)
                 OutlinedTextField(
-                    value = input,
-                    onValueChange = { input = it.take(120) },
+                    value = fieldValue,
+                    onValueChange = {
+                        fieldValue = it.copy(it.text.take(120))
+                        input = fieldValue.text
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -1463,14 +1468,6 @@ internal fun LibraryDocumentSheetHost(
         },
     )
 
-    renameTargetUri?.let { uri -> selectedDocument?.takeIf { it.uri == uri } }?.let { doc ->
-        RenameDocumentDialogHost(
-            doc = doc,
-            viewModel = viewModel,
-            onDismiss = { renameTargetUri = null },
-        )
-    }
-
     if (selectedDocument != null) {
         ModalBottomSheet(onDismissRequest = { viewModel.hideDocumentDetail() }) {
             val doc = selectedDocument!!
@@ -1504,6 +1501,16 @@ internal fun LibraryDocumentSheetHost(
                 showOpenAction = showOpenAction,
             )
         }
+    }
+
+    // After the sheet: a turned phone opens both again in this order, and the last is on top.
+    // @spec LIB-TTL-010
+    renameTargetUri?.let { uri -> selectedDocument?.takeIf { it.uri == uri } }?.let { doc ->
+        RenameDocumentDialogHost(
+            doc = doc,
+            viewModel = viewModel,
+            onDismiss = { renameTargetUri = null },
+        )
     }
 }
 

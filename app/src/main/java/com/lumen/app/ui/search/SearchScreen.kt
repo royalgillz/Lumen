@@ -129,6 +129,7 @@ import com.lumen.app.ui.common.continueReadingLabel
 import com.lumen.app.ui.common.folderDisplayName
 import com.lumen.app.ui.common.lastPageFor
 import com.lumen.app.ui.common.quantity
+import com.lumen.app.ui.common.rememberTextFieldValue
 import com.lumen.app.ui.library.LibraryDocumentSheetHost
 import com.lumen.app.ui.library.LibraryViewModel
 import com.lumen.app.ui.library.NothingIndexedState
@@ -459,6 +460,7 @@ private fun SearchHeader(
     onLogoClick: () -> Unit,
 ) {
     val focusManager = LocalFocusManager.current
+    var fieldValue by rememberTextFieldValue(query)
     Column(modifier = Modifier.background(MaterialTheme.colorScheme.background)) {
         Row(
             modifier = Modifier
@@ -491,8 +493,11 @@ private fun SearchHeader(
                 tonalElevation = 2.dp,
             ) {
                 TextField(
-                    value = query,
-                    onValueChange = onQueryChange,
+                    value = fieldValue,
+                    onValueChange = {
+                        fieldValue = it
+                        onQueryChange(it.text)
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(28.dp))
