@@ -9,6 +9,7 @@ import androidx.work.WorkManager
 import com.lumen.app.data.db.dao.DocumentDao
 import com.lumen.app.data.db.dao.ExternalOpenDao
 import com.lumen.app.data.db.entity.DocumentEntity
+import com.lumen.app.data.fs.DocumentLocations
 import com.lumen.app.data.fs.PdfFile
 import com.lumen.app.data.fs.SafRepository
 import com.lumen.app.domain.model.ExternalOpensGate
@@ -23,6 +24,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -214,6 +216,28 @@ class ExternalDocuments @Inject constructor(
         documentDao.getByUri(uri)?.lastOpenedAt ?: 0L,
         externalOpenDao.getByUri(uri)?.lastOpenedAt ?: 0L,
     )
+
+    /**
+     * What the user attached to a file of the library folder [treeUri] that another app opened
+     * before the folder listed it. Lumen could read such a file already, so it was not kept.
+     */
+    // @spec LIB-EXT-028
+    suspend fun handOverUserData(treeUri: String) {
+        val attached = (documentDao.userDataUris() + safRepository.lastPages.first().keys.map { Uri.decode(it) })
+            .distinct()
+            .filter { Uri.parse(it).pathSegments.firstOrNull() == "document" }
+        if (attached.isEmpty()) return
+        val files = documentDao.getByTreeUri(treeUri).associateBy { DocumentLocations.documentIdOf(it.uri) }
+        for (uri in attached) {
+            val file = files[DocumentLocations.documentIdOf(uri) ?: continue] ?: continue
+            if (classifyKeepAccessPick(uri, file.uri) != KeepAccessPick.SAME_DOCUMENT) continue
+            val moved = ExternalOpensGate.mutex.withLock {
+                // A kept PDF is handed over once its text is read.
+                (documentDao.getByUri(uri) == null).also { if (it) handOver(uri, file.uri) }
+            }
+            if (moved) _handedOver.emit(uri to file.uri)
+        }
+    }
 
     /** Hands every kept PDF that the library folder [treeUri] has indexed too over to that folder. */
     // @spec LIB-EXT-022

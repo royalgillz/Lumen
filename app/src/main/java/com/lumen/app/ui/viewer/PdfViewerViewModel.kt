@@ -498,7 +498,11 @@ class PdfViewerViewModel @Inject constructor(
     init {
         // @spec VIEW-EXT-012
         viewModelScope.launch {
-            externalDocuments.handedOver.collect { (from, to) -> redirectToCopy(from, to) }
+            externalDocuments.handedOver.collect { (from, to) ->
+                // Reopening it would ask for the password again.
+                // @spec VIEW-EXT-002
+                if (lastOpenedPassword.isNullOrEmpty()) redirectToCopy(from, to)
+            }
         }
     }
 
@@ -840,7 +844,9 @@ class PdfViewerViewModel @Inject constructor(
             if (pages.isEmpty()) {
                 // A document that is not or not completely in the index (being read,
                 // failed, encrypted, or not kept): scan the open file's text instead.
-                val scanned = if (doc?.status == DocumentEntity.STATUS_INDEXED) emptyList() else scanOpenDocument(trimmed)
+                val scanned = if (doc?.status == DocumentEntity.STATUS_INDEXED) emptyList() else {
+                    scanOpenDocument(trimmed, preferredPage ?: 0)
+                }
                 ensureActive()
                 if (scanned.isEmpty()) {
                     _runningSearch.compareAndSet(generation, 0)
@@ -890,17 +896,18 @@ class PdfViewerViewModel @Inject constructor(
      * semantics — every query phrase somewhere on the page, quoted phrases
      * adjacent), so page membership agrees with the phrase-aware highlighter
      * and the viewer never jumps to a "match" page with zero highlights.
-     * Publishes match pages progressively and lands on the first match as
-     * soon as it's found, so the reader isn't waiting on a full scan of a
-     * large file. Scanned pages without a text layer yield no words and
+     * Goes from [startPage] around to the page before it, publishes match pages
+     * progressively and lands on the first match as soon as it's found, so the
+     * reader isn't waiting on a full scan of a large file. Scanned pages without a text layer yield no words and
      * simply never match.
      */
     // @spec VIEW-MATCH-003
-    private suspend fun scanOpenDocument(keyword: String): List<Int> {
+    private suspend fun scanOpenDocument(keyword: String, startPage: Int): List<Int> {
         val renderer = currentRenderer ?: return emptyList()
         if (NormalizedMatcher.phrasesOf(keyword).isEmpty()) return emptyList()
         val found = mutableListOf<Int>()
-        for (p in 0 until renderer.pageCount) {
+        for (i in 0 until renderer.pageCount) {
+            val p = (startPage + i) % renderer.pageCount
             currentCoroutineContext().ensureActive()
             val words = runCatching { renderer.wordsForPage(p) }.getOrNull().orEmpty()
             if (words.isEmpty()) continue
@@ -909,7 +916,7 @@ class PdfViewerViewModel @Inject constructor(
             // only learns it here, before it publishes anything.
             currentCoroutineContext().ensureActive()
             found += p
-            _matchPages.value = found.toList()
+            _matchPages.value = found.sorted()
             if (found.size == 1) {
                 // Land immediately on the first hit while the scan continues.
                 val n = rectsFor(p).occurrences.size
@@ -1170,7 +1177,7 @@ class PdfViewerViewModel @Inject constructor(
 
     sealed class BookmarkEvent {
         data class Added(val id: Long, val page: Int) : BookmarkEvent()
-        data class Removed(val page: Int) : BookmarkEvent()
+        data object Removed : BookmarkEvent()
     }
 
     /** One-shot add/remove notifications driving the snackbar ("Bookmarked p. N —
@@ -1209,7 +1216,7 @@ class PdfViewerViewModel @Inject constructor(
                 val existing = bookmarkDao.getByPage(uri, page)
                 if (existing != null) {
                     bookmarkDao.deleteById(existing.id)
-                    _bookmarkEvents.tryEmit(BookmarkEvent.Removed(page))
+                    _bookmarkEvents.tryEmit(BookmarkEvent.Removed)
                 } else {
                     val id = bookmarkDao.insert(
                         BookmarkEntity(docUri = uri, pageNumber = page, createdAt = System.currentTimeMillis())
@@ -1227,7 +1234,10 @@ class PdfViewerViewModel @Inject constructor(
     }
 
     fun deleteBookmark(id: Long) {
-        appScope.launch { bookmarkDao.deleteById(id) }
+        appScope.launch {
+            bookmarkDao.deleteById(id)
+            _bookmarkEvents.tryEmit(BookmarkEvent.Removed)
+        }
     }
 
     // ── Reading progress ──────────────────────────────────────────────────────

@@ -74,6 +74,7 @@ import com.lumen.app.BuildConfig
 import com.lumen.app.data.fs.libraryTreeCoversTree
 import com.lumen.app.domain.model.ScorerVariant
 import com.lumen.app.ui.common.folderDisplayName
+import com.lumen.app.ui.common.quantity
 import com.lumen.app.ui.navigation.NavLayoutMode
 import com.lumen.app.ui.theme.ThemeMode
 import com.lumen.app.ui.icons.LumenBrandIcon
@@ -519,7 +520,7 @@ private fun IndexedFoldersCard(
                 if (lostPermissionFolders.isNotEmpty()) {
                     Icon(
                         Icons.Default.Warning,
-                        contentDescription = "${lostPermissionFolders.size} folders lost access",
+                        contentDescription = "${quantity(lostPermissionFolders.size, "folder")} lost access",
                         tint = MaterialTheme.colorScheme.secondary,
                         modifier = Modifier
                             .size(18.dp)

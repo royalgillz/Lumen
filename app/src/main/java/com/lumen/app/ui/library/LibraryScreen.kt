@@ -2,7 +2,6 @@ package com.lumen.app.ui.library
 
 import android.content.Intent
 import android.net.Uri
-import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -39,6 +38,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import android.provider.DocumentsContract
 import android.widget.Toast
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
@@ -615,7 +615,7 @@ private fun DocumentRow(
                     ) {
                         Icon(
                             Icons.Default.Bookmark,
-                            contentDescription = "$bookmarkCount bookmarks",
+                            contentDescription = quantity(bookmarkCount, "bookmark"),
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(14.dp),
                         )
@@ -708,7 +708,7 @@ private fun DocumentGridCard(
                     ) {
                         Icon(
                             Icons.Default.Bookmark,
-                            contentDescription = "$bookmarkCount bookmarks",
+                            contentDescription = quantity(bookmarkCount, "bookmark"),
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(11.dp),
                         )
@@ -1362,8 +1362,11 @@ internal fun RenameDocumentDialogHost(
             inFlight = inFlight,
             onRenameFile = { typed -> viewModel.startFileRename(doc, typed) },
             onRequestWriteGrant = {
+                // Android's folder screen opens at a document address, not at a tree's.
                 regrantLauncher.launch(
-                    doc.treeUri.takeIf { it.isNotBlank() }?.let(Uri::parse)
+                    doc.treeUri.takeIf { it.isNotBlank() }?.let(Uri::parse)?.let {
+                        DocumentsContract.buildDocumentUriUsingTree(it, DocumentsContract.getTreeDocumentId(it))
+                    }
                 )
             },
         ),

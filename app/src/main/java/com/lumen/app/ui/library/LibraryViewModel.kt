@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -199,9 +200,12 @@ class LibraryViewModel @Inject constructor(
 
     init {
         viewModelScope.launch {
-            val saved = safRepository.librarySortOrder.first()
-            sortOrder.value = runCatching { LibrarySortOrder.valueOf(saved) }
-                .getOrDefault(LibrarySortOrder.RECENTLY_ADDED)
+            // Followed, not read once: the Documents tab changes it too, and this screen can
+            // come back later. DataStore repeats a value on every write, hence the distinct.
+            safRepository.librarySortOrder.distinctUntilChanged().collect { saved ->
+                sortOrder.value = runCatching { LibrarySortOrder.valueOf(saved) }
+                    .getOrDefault(LibrarySortOrder.RECENTLY_ADDED)
+            }
         }
         viewModelScope.launch {
             selectedDocument.collectLatest { doc ->

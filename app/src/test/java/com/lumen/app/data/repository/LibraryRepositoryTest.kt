@@ -15,11 +15,15 @@ import com.lumen.app.data.db.entity.DocumentEntity
 import com.lumen.app.data.db.entity.DocumentTitleEntity
 import com.lumen.app.data.db.entity.PageEntity
 import com.lumen.app.data.fs.SafRepository
+import com.lumen.app.domain.model.ExternalOpensGate
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -191,6 +195,24 @@ class LibraryRepositoryTest {
         assertEquals(docs.toString(), db.documentDao().getByUri(inDocs)!!.treeUri)
         assertEquals("note", db.bookmarkDao().getByPage(inDocs, 4)!!.note)
         assertEquals(4, saf.getLastPage(inDocs))
+    }
+
+    // An index pass takes the gate before it looks at the rows of its folder.
+    // @spec LIB-IDX-024
+    @Test
+    fun removingAFolder_holdsTheGate_untilItsRowsAreGone() = runBlocking {
+        library.addFolder(work)
+        add(inWork, work)
+        ExternalOpensGate.mutex.lock()
+        val removing = launch(Dispatchers.Default) { library.removeFolder(work) }
+        try {
+            delay(300)
+            assertNotNull("waits its turn", db.documentDao().getByUri(inWork))
+        } finally {
+            ExternalOpensGate.mutex.unlock()
+        }
+        removing.join()
+        assertNull(db.documentDao().getByUri(inWork))
     }
 
     // @spec LIB-DUP-003

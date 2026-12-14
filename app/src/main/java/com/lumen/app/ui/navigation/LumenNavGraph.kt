@@ -377,10 +377,10 @@ private fun LumenScaffold(
                     // route arguments carry the new identity — rotation and
                     // process restore reopen the renamed file.
                     // @spec LIB-REN-008
-                    onRenamed = { newUri, newFilename, currentPage ->
+                    onRenamed = { newUri, newFilename, currentPage, search ->
                         navController.replaceScreen(
                             backStackEntry,
-                            pdfViewerRoute(newUri, page = currentPage, filename = newFilename),
+                            pdfViewerRoute(newUri, currentPage, newFilename, keyword = search, occurrence = -1),
                         )
                     },
                 )

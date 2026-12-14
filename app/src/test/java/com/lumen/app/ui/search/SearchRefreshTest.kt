@@ -3,6 +3,7 @@ package com.lumen.app.ui.search
 import android.app.Application
 import android.os.Looper
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -15,6 +16,8 @@ import com.lumen.app.data.db.entity.PageTextEntity
 import com.lumen.app.data.fs.SafRepository
 import com.lumen.app.data.repository.SearchRepository
 import com.lumen.app.data.repository.LibraryRepository
+import com.lumen.app.domain.model.IndexedWithin
+import com.lumen.app.domain.model.SearchFilters
 import com.lumen.app.domain.usecase.ExternalDocuments
 import com.lumen.app.domain.usecase.IndexExternalDocumentUseCase
 import com.lumen.app.domain.usecase.IndexLibraryUseCase
@@ -61,6 +64,8 @@ class SearchRefreshTest {
     private val searches = AtomicInteger()
     private lateinit var db: LumenDatabase
     private lateinit var viewModel: SearchViewModel
+    private lateinit var newViewModel: () -> SearchViewModel
+    private val savedState = SavedStateHandle()
 
     @Before
     fun setUp() {
@@ -75,7 +80,7 @@ class SearchRefreshTest {
         )
         val external = ExternalDocuments(app, db.documentDao(), db.externalOpenDao(), saf, work.workManager)
         val repository = SearchRepository(db.pageTextDao(), db.documentDao(), db.bookmarkDao(), Dispatchers.Default)
-        viewModel = SearchViewModel(
+        newViewModel = { SearchViewModel(
             app,
             SearchUseCase(repository),
             db.documentDao(),
@@ -90,7 +95,9 @@ class SearchRefreshTest {
             ),
             external,
             appScope,
-        )
+            savedState,
+        ) }
+        viewModel = newViewModel()
     }
 
     @After
@@ -144,6 +151,23 @@ class SearchRefreshTest {
         runBlocking { db.documentDao().delete(docId) }
         await("a removed document goes") { viewModel.results.value.isEmpty() }
         assertFalse("the list never went back to loading", loading.drop(1).contains(true))
+    }
+
+    // Android ended the app while a result was open.
+    // @spec SEARCH-UI-028
+    @Test
+    fun theSearchAndItsFilters_areThereAgain_afterTheAppWasEnded() {
+        viewModel.query.value = "walrus"
+        val filters = SearchFilters(folderIds = setOf("primary:Docs"), indexedWithin = IndexedWithin.THIS_WEEK)
+        viewModel.filters.value = filters
+        idle(1)
+        viewModel.viewModelScope.cancel()
+
+        viewModel = newViewModel()
+
+        assertEquals("walrus", viewModel.query.value)
+        assertEquals(filters, viewModel.filters.value)
+        await("it runs again") { viewModel.shownSearch.value?.first == "walrus" }
     }
 
     // The rows on screen are still the old ones while the next search runs.

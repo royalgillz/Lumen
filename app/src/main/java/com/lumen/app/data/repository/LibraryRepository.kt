@@ -7,6 +7,7 @@ import com.lumen.app.data.db.entity.DocumentEntity
 import com.lumen.app.data.fs.SafRepository
 import com.lumen.app.data.fs.libraryTreeCoversDoc
 import com.lumen.app.data.fs.libraryTreeCoversTree
+import com.lumen.app.domain.model.ExternalOpensGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,6 +15,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -60,8 +62,10 @@ class LibraryRepository @Inject constructor(
 
     /** The folder leaves the list first: an index pass that is still stopping checks the
      *  list to learn that what it wrote last is not wanted. */
-    // @spec LIB-IDX-015
-    suspend fun removeFolder(treeUri: Uri) {
+    // The gate makes a pass wait that starts because the folder was added again at once: it
+    // would find the old rows up to date just before they go.
+    // @spec LIB-IDX-015, LIB-IDX-024
+    suspend fun removeFolder(treeUri: Uri) = ExternalOpensGate.mutex.withLock {
         safRepository.removeFolder(treeUri)
         dropDocuments(treeUri.toString())
     }

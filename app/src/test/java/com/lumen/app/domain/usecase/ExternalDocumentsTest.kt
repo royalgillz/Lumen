@@ -315,6 +315,68 @@ class ExternalDocumentsTest {
         assertNull(db.externalOpenDao().getByUri(mail))
     }
 
+    // Opened from the Files app before the folder listed it: Lumen could read it, so it was
+    // never kept.
+    // @spec LIB-EXT-028
+    @Test
+    fun handOverUserData_findsWhatWasAttachedBeforeTheFolderListedTheFile() = runBlocking {
+        val before = doc("vol:Docs/a.pdf")
+        bookmark(before, 1, "mine")
+        saf.saveLastPage(before, 7)
+        opened(before, at = 50, persisted = false)
+        bookmark(doc("vol:Docs/b.pdf"), 2, "not in the folder")
+        val open = viewer().apply { openDocument(before) }
+
+        external.handOverUserData(tree.toString())
+        assertEquals("the folder does not list it yet", mapOf(1 to "mine"), notes(before))
+
+        row(inLibrary, treeUri = tree.toString(), status = DocumentEntity.STATUS_PENDING)
+        external.handOverUserData(tree.toString())
+
+        assertEquals(mapOf(1 to "mine"), notes(inLibrary))
+        assertEquals(7, saf.getLastPage(inLibrary))
+        assertEquals(50L, db.documentDao().getByUri(inLibrary)!!.lastOpenedAt)
+        assertNull(db.externalOpenDao().getByUri(before))
+        assertEquals(mapOf(2 to "not in the folder"), notes(doc("vol:Docs/b.pdf")))
+        await("the viewer is sent to the library") { open.redirect.value != null }
+    }
+
+    // @spec LIB-EXT-028
+    @Test
+    fun handOverUserData_leavesAKeptPdfUntilItsTextIsRead() = runBlocking {
+        val kept = doc("vol:Docs/a.pdf")
+        row(kept, expiresAt = Long.MAX_VALUE)
+        bookmark(kept, 1, "mine")
+        Files.contents += mapOf("vol:Docs/a.pdf" to "not a real PDF")
+        val open = viewer().apply { openDocument(kept) }
+        await("the viewer is done") { open.documentState.value is PdfViewerViewModel.DocumentState.Failed }
+        row(inLibrary, treeUri = tree.toString(), status = DocumentEntity.STATUS_PENDING)
+
+        external.handOverUserData(tree.toString())
+
+        assertNotNull(db.documentDao().getByUri(kept))
+        assertEquals(mapOf(1 to "mine"), notes(kept))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNull("its bookmarks are not there yet", open.redirect.value)
+    }
+
+    // @spec LIB-EXT-028, VIEW-EXT-002
+    @Test
+    fun handOverUserData_leavesAnUnlockedPdfOpen() = runBlocking {
+        val before = doc("vol:Docs/a.pdf")
+        bookmark(before, 1, "mine")
+        Files.contents += mapOf("vol:Docs/a.pdf" to "not a real PDF")
+        val open = viewer().apply { openDocument(before, "password") }
+        await("the viewer is done") { open.documentState.value is PdfViewerViewModel.DocumentState.Failed }
+        row(inLibrary, treeUri = tree.toString(), status = DocumentEntity.STATUS_PENDING)
+
+        external.handOverUserData(tree.toString())
+
+        assertEquals(mapOf(1 to "mine"), notes(inLibrary))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNull("the password would be asked again", open.redirect.value)
+    }
+
     // @spec LIB-EXT-022
     @Test
     fun handOver_toItself_changesNothing() = runBlocking {

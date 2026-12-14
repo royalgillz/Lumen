@@ -35,7 +35,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlin.math.abs
-import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 
@@ -166,6 +165,9 @@ class PdfDocumentView @JvmOverloads constructor(
     /** Which handle the finger holds mid-drag (null = no drag). The model can
      *  swap the role mid-drag when a handle crosses its counterpart. */
     private var draggingSelectionStart: Boolean? = null
+
+    /** Where the Back gesture is kept off the handles now. */
+    private var handleRects = emptyList<Rect>()
     private var actionMode: ActionMode? = null
     /** True while the floating menu is intentionally re-anchored (handle drag);
      *  suppresses the destroy callback's selection clear. */
@@ -783,6 +785,7 @@ class PdfDocumentView @JvmOverloads constructor(
         for (i in layerWindow) scheduleBaseRender(i)
         scheduleTileRender(shown, zoom)
         drawScrollbar(canvas)
+        keepBackGestureOffHandles()
     }
 
     /** The on-screen part of a page, in page-local points. */
@@ -1367,13 +1370,10 @@ class PdfDocumentView @JvmOverloads constructor(
      *  touch radius around the teardrop body; null when neither. */
     private fun hitTestHandle(x: Float, y: Float): Boolean? {
         val slop = HANDLE_TOUCH_RADIUS_DP * density
-        val r = HANDLE_RADIUS_DP * density
         var best: Boolean? = null
         var bestDist = Float.MAX_VALUE
         for (start in booleanArrayOf(true, false)) {
-            val a = handleAnchorScreen(start) ?: continue
-            val cx = a[0] + if (start) -r else r
-            val cy = a[1] + r
+            val (cx, cy) = handleCenterScreen(start) ?: continue
             val dx = x - cx
             val dy = y - cy
             val d = dx * dx + dy * dy
@@ -1383,6 +1383,12 @@ class PdfDocumentView @JvmOverloads constructor(
             }
         }
         return best
+    }
+
+    private fun handleCenterScreen(start: Boolean): FloatArray? = handleAnchorScreen(start)?.also {
+        val r = HANDLE_RADIUS_DP * density
+        it[0] += if (start) -r else r
+        it[1] += r
     }
 
     /** Screen-space anchor of a handle: the outer bottom corner of the start /
@@ -1500,6 +1506,21 @@ class PdfDocumentView @JvmOverloads constructor(
         }
         drawSelectionHandle(canvas, docPageRect, start = true, model)
         drawSelectionHandle(canvas, docPageRect, start = false, model)
+    }
+
+    /** Near the edge of the screen Android takes a sideways drag for its Back gesture. */
+    // @spec VIEW-SEL-004
+    private fun keepBackGestureOffHandles() {
+        if (selection == null && handleRects.isEmpty()) return
+        val reach = HANDLE_TOUCH_RADIUS_DP * density
+        val rects = listOf(true, false).mapNotNull { start ->
+            handleCenterScreen(start)?.let { (x, y) ->
+                Rect((x - reach).toInt(), (y - reach).toInt(), (x + reach).toInt(), (y + reach).toInt())
+            }
+        }
+        if (rects == handleRects) return
+        handleRects = rects
+        ViewCompat.setSystemGestureExclusionRects(this, rects)
     }
 
     /** Material-style teardrop: a circle hanging below the word's bottom corner

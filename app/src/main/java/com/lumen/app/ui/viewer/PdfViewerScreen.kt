@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -70,6 +71,8 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.SwapVert
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -108,6 +111,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onSizeChanged
@@ -118,6 +123,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -139,11 +146,14 @@ import com.lumen.app.data.pdf.PdfHighlighter
 import com.lumen.app.data.pdf.withMuPdfDocument
 import com.lumen.app.domain.model.DocumentTitles
 import com.lumen.app.domain.usecase.KeepExternalAccessUseCase
+import com.lumen.app.ui.common.QuickPickFolder
 import com.lumen.app.ui.common.quantity
+import com.lumen.app.ui.common.quickPickInitialUriString
 import com.lumen.app.ui.common.rememberTextFieldValue
 import com.lumen.app.ui.theme.LocalLumenDarkTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
@@ -170,7 +180,7 @@ fun PdfViewerScreen(
     onBack: () -> Unit,
     // A file rename changed the document's URI: the host replaces this nav
     // entry so the route arguments carry the new URI (LIB-REN-008).
-    onRenamed: (newUri: String, newFilename: String, page: Int) -> Unit = { _, _, _ -> },
+    onRenamed: (newUri: String, newFilename: String, page: Int, search: String) -> Unit = { _, _, _, _ -> },
     viewModel: PdfViewerViewModel = hiltViewModel(),
     libraryViewModel: com.lumen.app.ui.library.LibraryViewModel = hiltViewModel(),
 ) {
@@ -223,10 +233,9 @@ fun PdfViewerScreen(
         ?: pageNumber
     val displayPage = remember(uri) { mutableIntStateOf(initialPage) }
     val pageCount = remember(uri) { mutableIntStateOf(0) }
-    var showPageJump by remember(uri) { mutableStateOf(false) }
-    var pageJumpInput by remember(uri) { mutableStateOf("") }
+    var showPageJump by rememberSaveable(uri) { mutableStateOf(false) }
+    var pageJumpInput by rememberSaveable(uri) { mutableStateOf("") }
     var showPasswordPrompt by remember(uri) { mutableStateOf(false) }
-    var passwordInput by remember(uri) { mutableStateOf("") }
     // Saveable: losing this on rotation reopened an unlocked encrypted PDF with a
     // null password and re-prompted the reader.
     var activePdfPassword by rememberSaveable(uri) { mutableStateOf<String?>(null) }
@@ -238,6 +247,7 @@ fun PdfViewerScreen(
     // keyword so the reader can immediately step between occurrences.
     var isViewerSearchActive by rememberSaveable(uri) { mutableStateOf(keyword.isNotBlank()) }
     var viewerSearchText by rememberSaveable(uri) { mutableStateOf(keyword) }
+    fun openSearch() = if (isViewerSearchActive) viewerSearchText.trim() else ""
     // The query whose highlights stay on screen when the search bar is hidden.
     // Cleared on explicit dismiss (X / toggle off) — falling back to the nav-arg
     // keyword there resurrected the original search and teleported the view back
@@ -267,7 +277,7 @@ fun PdfViewerScreen(
     }
     var showBrightnessSlider by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
-    var showBookmarksSheet by remember { mutableStateOf(false) }
+    var showBookmarksSheet by remember(uri) { mutableStateOf(false) }
     var noteDialogBookmarkId by rememberSaveable(uri) { mutableStateOf<Long?>(null) }
     var noteDialogText by rememberSaveable(uri) { mutableStateOf("") }
     var deleteAskId by rememberSaveable(uri) { mutableStateOf<Long?>(null) }
@@ -327,7 +337,7 @@ fun PdfViewerScreen(
         snackbarHostState = snackbarHostState,
         showOpenAction = false,
         onFileRenamed = { newUri, newFilename ->
-            onRenamed(newUri, newFilename, viewModel.lastViewedPage.coerceAtLeast(0))
+            onRenamed(newUri, newFilename, viewModel.lastViewedPage.coerceAtLeast(0), openSearch())
         },
     )
 
@@ -430,8 +440,8 @@ fun PdfViewerScreen(
 
     // The document is at a different URI now: the nav entry is replaced (the same
     // replace pattern a file rename uses — the old URI's stores were re-keyed). Not
-    // while a bookmark note is being typed. Toasts, because the replacement would
-    // take a snackbar away with it.
+    // while a bookmark note is being typed; an open search goes along. Toasts, because
+    // the replacement would take a snackbar away with it.
     // @spec VIEW-EXT-002, VIEW-EXT-006, VIEW-EXT-011, VIEW-EXT-012
     val redirect by viewModel.redirect.collectAsState()
     LaunchedEffect(uri, redirect, noteDialogBookmarkId) {
@@ -440,11 +450,11 @@ fun PdfViewerScreen(
         when (val result = event.result) {
             is KeepExternalAccessUseCase.Result.Rekeyed -> {
                 toast(MSG_KEPT)
-                onRenamed(result.newUri, event.newDisplayName ?: filename, displayPage.intValue)
+                onRenamed(result.newUri, event.newDisplayName ?: filename, displayPage.intValue, openSearch())
             }
             is KeepExternalAccessUseCase.Result.DifferentDocument -> {
                 toast("That's a different PDF. It's searchable for 7 days unless it's password-protected.")
-                onRenamed(result.newUri, event.newDisplayName ?: "PDF", 0)
+                onRenamed(result.newUri, event.newDisplayName ?: "PDF", 0, "")
             }
             is KeepExternalAccessUseCase.Result.AlreadySearchable -> {
                 if (event.fromPick) {
@@ -457,6 +467,7 @@ fun PdfViewerScreen(
                     result.uri,
                     event.newDisplayName ?: if (result.sameDocument) filename else "PDF",
                     if (result.sameDocument) displayPage.intValue else 0,
+                    if (result.sameDocument) openSearch() else "",
                 )
             }
             else -> Unit
@@ -506,6 +517,12 @@ fun PdfViewerScreen(
     LaunchedEffect(uri, activePdfPassword, passwordAttempt, deliveryId) {
         if (!parsedUriIsValid) return@LaunchedEffect
         viewModel.openDocument(uri, activePdfPassword, displayName = filename)
+    }
+
+    // Another app can hand over a PDF while the details of this one are open.
+    // @spec VIEW-SESS-002
+    LaunchedEffect(uri) {
+        if (libraryViewModel.selectedDocument.value?.uri != uri) libraryViewModel.hideDocumentDetail()
     }
 
     // The file can be edited in another app while Lumen is in the background.
@@ -623,6 +640,7 @@ fun PdfViewerScreen(
     // match; later runs (typing in the search bar) start at the first match.
     val renderer = (documentState as? PdfViewerViewModel.DocumentState.Loaded)?.takeIf { it.uri == uri }?.renderer
     var searchedRenderer by remember(uri) { mutableStateOf<MuPdfPageRenderer?>(null) }
+    var searchedQuery by remember(uri) { mutableStateOf("") }
     LaunchedEffect(uri, effectiveQuery, activePdfPassword, renderer) {
         if (renderer == null) return@LaunchedEffect
         delay(180)
@@ -630,6 +648,7 @@ fun PdfViewerScreen(
         // @spec VIEW-SESS-003
         val reloaded = searchedRenderer != null && searchedRenderer !== renderer
         searchedRenderer = renderer
+        searchedQuery = effectiveQuery
         // Any query other than the restored one is user-driven — its jumps must
         // never be swallowed, even if the restored search itself found nothing.
         // @spec VIEW-SESS-001
@@ -640,7 +659,11 @@ fun PdfViewerScreen(
         }
         if (!initialSearchDone && keyword.isNotBlank() && effectiveQuery == keyword.trim()) {
             initialSearchDone = true
-            viewModel.runInDocumentSearch(uri, effectiveQuery, activePdfPassword, pageNumber, occurrence)
+            // Below 0 the search only goes on at a new address: the page stays.
+            // @spec VIEW-EXT-012
+            viewModel.runInDocumentSearch(
+                uri, effectiveQuery, activePdfPassword, pageNumber, occurrence, land = occurrence >= 0,
+            )
         } else if (reloaded) {
             panToMatch = false
             viewModel.runInDocumentSearch(
@@ -654,7 +677,8 @@ fun PdfViewerScreen(
     // Bookmark add/remove feedback. Added offers a jump into the optional note.
     // Per document, like the note dialog it opens.
     LaunchedEffect(uri) {
-        viewModel.bookmarkEvents.collect { event ->
+        // Latest: "Add note" of an older message would write to a bookmark that is gone.
+        viewModel.bookmarkEvents.collectLatest { event ->
             when (event) {
                 is PdfViewerViewModel.BookmarkEvent.Added -> {
                     val result = snackbarHostState.showSnackbar(
@@ -667,7 +691,7 @@ fun PdfViewerScreen(
                         noteDialogBookmarkId = event.id
                     }
                 }
-                is PdfViewerViewModel.BookmarkEvent.Removed -> {
+                PdfViewerViewModel.BookmarkEvent.Removed -> {
                     snackbarHostState.showSnackbar(
                         message = "Bookmark removed",
                         duration = SnackbarDuration.Short,
@@ -770,53 +794,30 @@ fun PdfViewerScreen(
 
     // ── Dialogs ───────────────────────────────────────────────────────────────
     if (showPasswordPrompt) {
-        val wrongPassword =
-            (documentState as? PdfViewerViewModel.DocumentState.NeedsPassword)?.wrongPassword == true
-        AlertDialog(
-            onDismissRequest = {
-                showPasswordPrompt = false
-                passwordInput = ""
+        PasswordDialog(
+            wrongPassword =
+                (documentState as? PdfViewerViewModel.DocumentState.NeedsPassword)?.wrongPassword == true,
+            onSubmit = { password ->
+                activePdfPassword = password.ifBlank { null }
+                // Every tap retries, even with an identical password; the
+                // dialog stays up so a rejection surfaces its error line
+                // right here (Loaded closes it).
+                // @spec VIEW-LOCK-001
+                passwordAttempt++
             },
-            title = { Text("Encrypted PDF") },
-            text = {
-                Column {
-                    TextField(
-                        value = passwordInput,
-                        onValueChange = { passwordInput = it },
-                        label = { Text("Enter PDF password") },
-                        singleLine = true,
-                        isError = wrongPassword,
-                    )
-                    if (wrongPassword) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            "Incorrect password. Try again.",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    activePdfPassword = passwordInput.ifBlank { null }
-                    // Every tap retries, even with an identical password; the
-                    // dialog stays up so a rejection surfaces its error line
-                    // right here (Loaded closes it).
-                    // @spec VIEW-LOCK-001
-                    passwordAttempt++
-                }) { Text("Open") }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    showPasswordPrompt = false
-                    passwordInput = ""
-                }) { Text("Cancel") }
-            },
+            onDismiss = { showPasswordPrompt = false },
         )
     }
 
     if (showPageJump && pageCount.intValue > 0) {
+        val goToPage = {
+            val target = pageJumpInput.toIntOrNull()?.minus(1)
+            if (target != null && target in 0 until pageCount.intValue) {
+                pdfDocView.value?.jumpToPage(target, animate = true)
+            }
+            showPageJump = false
+            pageJumpInput = ""
+        }
         AlertDialog(
             onDismissRequest = { showPageJump = false },
             title = { Text("Go to page") },
@@ -826,19 +827,11 @@ fun PdfViewerScreen(
                     onValueChange = { pageJumpInput = it.filter { c -> c.isDigit() } },
                     label = { Text("Page (1–${pageCount.intValue})") },
                     singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Go),
+                    keyboardActions = KeyboardActions(onGo = { goToPage() }),
                 )
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    val target = pageJumpInput.toIntOrNull()?.minus(1)
-                    if (target != null && target in 0 until pageCount.intValue) {
-                        pdfDocView.value?.jumpToPage(target, animate = true)
-                    }
-                    showPageJump = false
-                    pageJumpInput = ""
-                }) { Text("Go") }
-            },
+            confirmButton = { TextButton(onClick = goToPage) { Text("Go") } },
             dismissButton = {
                 TextButton(onClick = { showPageJump = false; pageJumpInput = "" }) { Text("Cancel") }
             },
@@ -917,7 +910,17 @@ fun PdfViewerScreen(
             onContinue = {
                 viewModel.saveFolderAsked()
                 runCatching {
-                    saveFolderLauncher.launch(Uri.parse(ExternalAccessPickerTargets.lumenPdfsInitialUri()))
+                    // Android's screen cannot open at a folder that does not exist, and shows
+                    // its Downloads list then, whose folders have another address.
+                    saveFolderLauncher.launch(
+                        Uri.parse(
+                            if (saveFolderReady == false) {
+                                quickPickInitialUriString(QuickPickFolder.DOWNLOADS.documentId)
+                            } else {
+                                ExternalAccessPickerTargets.lumenPdfsInitialUri()
+                            }
+                        )
+                    )
                 }.onFailure {
                     scope.launch { snackbarHostState.showSnackbar("Couldn't open the folder picker") }
                 }
@@ -1392,6 +1395,10 @@ fun PdfViewerScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             var fieldValue by rememberTextFieldValue(viewerSearchText)
+                            // Opened from a search result, the bar has its text already.
+                            // @spec VIEW-MATCH-009
+                            val searchField = remember { FocusRequester() }
+                            LaunchedEffect(Unit) { if (viewerSearchText.isEmpty()) searchField.requestFocus() }
                             TextField(
                                 value = fieldValue,
                                 onValueChange = {
@@ -1399,7 +1406,7 @@ fun PdfViewerScreen(
                                     viewerSearchText = it.text
                                     controlsTouchTick++
                                 },
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(1f).focusRequester(searchField),
                                 placeholder = { Text("Search in document…", style = MaterialTheme.typography.bodySmall) },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
@@ -1460,14 +1467,19 @@ fun PdfViewerScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(horizontal = 8.dp),
                                 )
-                            } else if (runningSearch != 0) {
+                            } else if (runningSearch != 0 ||
+                                // Not started yet: the document is still opening.
+                                // @spec VIEW-MATCH-006
+                                (viewerSearchQuery.isNotEmpty() && !isFailed && !isLocked &&
+                                    (viewerSearchQuery != searchedQuery || searchedRenderer !== renderer))
+                            ) {
                                 Text(
                                     "Searching…",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(horizontal = 8.dp),
                                 )
-                            } else if (viewerSearchText.isNotBlank()) {
+                            } else if (viewerSearchText.isNotBlank() && renderer != null) {
                                 Text(
                                     "No matches",
                                     style = MaterialTheme.typography.labelSmall,
@@ -1800,6 +1812,55 @@ private fun ExternalPdfCard(
     }
 }
 
+/** Asks for the password of a PDF. The keyboard must take it for one: it learns ordinary
+ *  words, suggests them later, and may send them to its maker. */
+// @spec VIEW-LOCK-001, VIEW-LOCK-002
+@Composable
+internal fun PasswordDialog(wrongPassword: Boolean, onSubmit: (String) -> Unit, onDismiss: () -> Unit) {
+    var password by remember { mutableStateOf("") }
+    var visible by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Encrypted PDF") },
+        text = {
+            Column {
+                TextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("Enter PDF password") },
+                    singleLine = true,
+                    isError = wrongPassword,
+                    visualTransformation =
+                        if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { visible = !visible }) {
+                            Icon(
+                                if (visible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                contentDescription = if (visible) "Hide password" else "Show password",
+                            )
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        imeAction = ImeAction.Go,
+                    ),
+                    keyboardActions = KeyboardActions(onGo = { onSubmit(password) }),
+                )
+                if (wrongPassword) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Incorrect password. Try again.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { onSubmit(password) }) { Text("Open") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
 /** Shown once, before Android's own folder screen, which does not say what it is for. */
 // @spec VIEW-EXT-013
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1822,8 +1883,8 @@ private fun SaveFolderSheet(folderReady: Boolean?, onContinue: () -> Unit, onDis
                 "Lumen saves your PDFs in Download/${LumenPdfsFolder.FOLDER_NAME} on this phone. " +
                     "Android asks you to allow this folder. " +
                     if (folderReady == false) {
-                        "On the next screen, open Download, make a new folder called " +
-                            "${LumenPdfsFolder.FOLDER_NAME}, open it and tap Use this folder. "
+                        "On the next screen, open the folder ${LumenPdfsFolder.FOLDER_NAME} (make it first " +
+                            "if it is not there), then confirm. "
                     } else {
                         "On the next screen, tap Use this folder, then Allow. "
                     } +

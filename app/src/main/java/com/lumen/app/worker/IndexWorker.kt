@@ -132,6 +132,8 @@ class IndexWorker @AssistedInject constructor(
             }
         )
 
+        externalDocuments.handOverUserData(folderUri.toString())
+
         var finished = pdfs.size - todo.size
         suspend fun read(pdf: PdfFile, textOnly: Boolean): Read {
             setProgress(workDataOf(KEY_PROGRESS to finished, KEY_TOTAL to pdfs.size))

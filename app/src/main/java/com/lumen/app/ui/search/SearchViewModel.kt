@@ -5,6 +5,7 @@ import android.net.Uri
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.withContext
 import android.os.Build
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.work.WorkInfo
@@ -19,6 +20,7 @@ import com.lumen.app.data.repository.SearchRepository
 import com.lumen.app.di.ApplicationScope
 import com.lumen.app.BuildConfig
 import com.lumen.app.domain.model.ExternalOpensGate
+import com.lumen.app.domain.model.IndexedWithin
 import com.lumen.app.domain.model.PendingSearch
 import com.lumen.app.domain.model.ScorerVariant
 import com.lumen.app.domain.model.RecentDocument
@@ -79,10 +81,18 @@ class SearchViewModel @Inject constructor(
     // they must run to completion even when the user leaves the screen
     // mid-round-trip (a cancelled keep-access would leak the taken grant).
     @ApplicationScope private val appScope: CoroutineScope,
+    // Android can end the app while a result is open; Back leads to the same search then.
+    // @spec SEARCH-UI-028
+    private val savedState: SavedStateHandle,
 ) : ViewModel() {
 
-    val query = MutableStateFlow("")
-    val filters = MutableStateFlow(SearchFilters())
+    val query: MutableStateFlow<String> = savedState.getMutableStateFlow("query", "")
+    val filters = MutableStateFlow(
+        SearchFilters(
+            folderIds = savedState.get<Array<String>>("folders").orEmpty().toSet(),
+            indexedWithin = IndexedWithin.valueOf(savedState["within"] ?: IndexedWithin.ANY_TIME.name),
+        )
+    )
 
     // Bumps to the consumed request's id when a launcher hand-off lands, so the
     // hosting screen can focus the search field; 0 = nothing arrived yet.
@@ -279,7 +289,8 @@ class SearchViewModel @Inject constructor(
             }
         }
 
-        // Restore persisted filter settings (folder filters not persisted — they can be stale)
+        // Restore persisted filter settings (folder filters are kept only while the app is
+        // open — they can be stale)
         viewModelScope.launch {
             val ocrOnly = safRepository.savedFilterOcrOnly.first()
             val sortOrderStr = safRepository.savedFilterSortOrder.first()
@@ -353,6 +364,8 @@ class SearchViewModel @Inject constructor(
         filters
             .drop(1)
             .onEach { f ->
+                savedState["folders"] = f.folderIds.toTypedArray()
+                savedState["within"] = f.indexedWithin.name
                 try {
                     safRepository.saveFilterOcrOnly(f.ocrOnly)
                     safRepository.saveFilterSortOrder(f.sortOrder.name)
