@@ -146,6 +146,7 @@ import com.lumen.app.data.pdf.PdfHighlighter
 import com.lumen.app.data.pdf.withMuPdfDocument
 import com.lumen.app.domain.model.DocumentTitles
 import com.lumen.app.domain.usecase.KeepExternalAccessUseCase
+import com.lumen.app.ui.common.PickFolder
 import com.lumen.app.ui.common.QuickPickFolder
 import com.lumen.app.ui.common.quantity
 import com.lumen.app.ui.common.quickPickInitialUriString
@@ -376,7 +377,7 @@ fun PdfViewerScreen(
         }
     }
     val saveFolderLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree(),
+        PickFolder(),
     ) { tree -> if (tree != null) viewModel.saveToLumenPdfs(uri, filename, tree) }
     // The reader tapped the page to hide the offer: a zoom brings back only the controls.
     // @spec VIEW-EXT-003

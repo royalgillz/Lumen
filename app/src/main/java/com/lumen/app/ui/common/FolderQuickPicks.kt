@@ -1,7 +1,11 @@
 package com.lumen.app.ui.common
 
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -64,6 +68,23 @@ internal fun encodeDocumentId(documentId: String): String = buildString {
             append('%').append("%02X".format(i))
         }
     }
+}
+
+/**
+ * Android's folder screen. On Android 8 and 9 it opens at an empty "Recent" page without a
+ * button to choose a folder, and hides the phone's storage and memory cards from its side menu.
+ */
+// @spec LIB-QPK-003
+class PickFolder : ActivityResultContracts.OpenDocumentTree() {
+    override fun createIntent(context: Context, input: Uri?): Intent =
+        super.createIntent(context, input).apply {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                if (input == null) {
+                    putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse(quickPickInitialUriString("primary:")))
+                }
+                putExtra("android.content.extra.SHOW_ADVANCED", true)
+            }
+        }
 }
 
 /**

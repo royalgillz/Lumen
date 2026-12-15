@@ -275,11 +275,10 @@ class PdfDocumentView @JvmOverloads constructor(
         setBackgroundColor(0xFF_141414.toInt())
         scaleDetector = ScaleGestureDetector(context, ScaleListener())
         gestureDetector = GestureDetector(context, GestureListener())
-        isFocusable = true
-        isFocusableInTouchMode = true
-        // Android tints a focused view grey after a key press, here the pages themselves.
+        // Handles no keys. With focus the pages were tinted grey after a key press, and
+        // closing them passed the focus on to the search field, which opened the keyboard.
         // @spec VIEW-RENDER-009
-        defaultFocusHighlightEnabled = false
+        isFocusable = false
     }
 
     fun setListener(l: Listener?) {

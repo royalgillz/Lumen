@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -82,6 +83,15 @@ class MainActivity : ComponentActivity() {
             }
         }
         externalPdf.value = processExternalIntent(intent, newDelivery = savedInstanceState == null)
+        // Android 8 always gives some view the focus. Without this it is the search field,
+        // and the keyboard opens each time the user comes back to Lumen.
+        // @spec SEARCH-UI-029
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            findViewById<View>(android.R.id.content).apply {
+                isFocusableInTouchMode = true
+                defaultFocusHighlightEnabled = false
+            }
+        }
         setContent {
             // Nothing composes until theme, layout, and destination have loaded
             // from DataStore — a dark-theme user never sees a light first frame.

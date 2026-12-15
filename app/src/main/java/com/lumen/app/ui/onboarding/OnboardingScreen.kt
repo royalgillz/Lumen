@@ -3,7 +3,6 @@ package com.lumen.app.ui.onboarding
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
@@ -57,6 +56,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import com.lumen.app.ui.common.FolderQuickPickRow
+import com.lumen.app.ui.common.PickFolder
 import com.lumen.app.ui.common.quantity
 import com.lumen.app.ui.icons.FolderIcon
 import com.lumen.app.ui.icons.LumenBrandIcon
@@ -103,7 +103,7 @@ fun OnboardingScreen(
     BackHandler(enabled = currentPage > 0) { currentPage-- }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
+        PickFolder()
     ) { uri: Uri? ->
         uri?.let { viewModel.addFolder(it) }
     }

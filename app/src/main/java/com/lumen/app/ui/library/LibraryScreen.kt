@@ -3,7 +3,6 @@ package com.lumen.app.ui.library
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -118,6 +117,7 @@ import com.lumen.app.domain.model.LibraryCounts
 import com.lumen.app.domain.model.indexWarningLine
 import com.lumen.app.ui.common.FolderQuickPickRow
 import com.lumen.app.ui.common.PdfThumbnail
+import com.lumen.app.ui.common.PickFolder
 import com.lumen.app.ui.common.folderDisplayName
 import com.lumen.app.ui.common.lastPageFor
 import com.lumen.app.ui.common.quantity
@@ -166,7 +166,7 @@ fun LibraryScreen(
     var otherAppsChosen by rememberSaveable { mutableStateOf<Boolean?>(null) }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
+        PickFolder()
     ) { uri: Uri? ->
         uri?.let { viewModel.addFolder(it) }
     }
@@ -1340,7 +1340,7 @@ internal fun RenameDocumentDialogHost(
     val isIndexing by viewModel.isIndexing.collectAsState()
     LaunchedEffect(doc.uri, isIndexing) { gate = viewModel.fileRenameGate(doc) }
     val regrantLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
+        PickFolder()
     ) { uri: Uri? ->
         uri?.let {
             scope.launch {

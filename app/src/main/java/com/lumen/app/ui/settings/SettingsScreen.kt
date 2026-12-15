@@ -9,7 +9,6 @@ import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
@@ -73,6 +72,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import com.lumen.app.BuildConfig
 import com.lumen.app.data.fs.libraryTreeCoversTree
 import com.lumen.app.domain.model.ScorerVariant
+import com.lumen.app.ui.common.PickFolder
 import com.lumen.app.ui.common.folderDisplayName
 import com.lumen.app.ui.common.quantity
 import com.lumen.app.ui.navigation.NavLayoutMode
@@ -118,7 +118,7 @@ fun SettingsScreen(
     }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
+        PickFolder()
     ) { uri: Uri? ->
         uri?.let { viewModel.addFolder(it) }
     }

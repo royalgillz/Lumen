@@ -53,7 +53,11 @@ class PdfDocumentViewTest {
 
     // @spec VIEW-RENDER-009
     @Test
-    fun `a key press does not tint the pages`() = assertFalse(view().defaultFocusHighlightEnabled)
+    fun `the pages never take the keyboard focus`() {
+        val view = view()
+        assertFalse(view.requestFocus())
+        assertFalse(view.requestFocusFromTouch())
+    }
 
     private fun idle(ms: Long) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
 
