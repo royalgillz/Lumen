@@ -56,7 +56,7 @@ class MainViewModelTest {
 
     private fun viewModel(documentDao: DocumentDao = db.documentDao()) = MainViewModel(
         saf,
-        IndexLibraryUseCase(LibraryRepository(saf, documentDao), work.workManager),
+        IndexLibraryUseCase(LibraryRepository(saf, documentDao), work.workManager, ExternalDocuments(context, documentDao, db.externalOpenDao(), saf, work.workManager)),
         documentDao,
         db.pageTextDao(),
         db.externalOpenDao(),

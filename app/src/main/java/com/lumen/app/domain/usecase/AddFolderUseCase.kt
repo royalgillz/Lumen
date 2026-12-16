@@ -11,6 +11,7 @@ import javax.inject.Inject
 class AddFolderUseCase @Inject constructor(
     private val libraryRepository: LibraryRepository,
     private val workManager: WorkManager,
+    private val indexLibrary: IndexLibraryUseCase,
 ) {
     /** Adds the folder and starts reading it. When a library folder already contains it,
      *  nothing is added and that folder is returned. */
@@ -19,6 +20,9 @@ class AddFolderUseCase @Inject constructor(
         if (treeUri !in libraryRepository.folders.first()) {
             libraryRepository.closestFolderAround(treeUri)?.let { return it }
         }
+        // Whoever asks for reading wants it to go on.
+        // @spec LIB-IDX-026
+        indexLibrary.resume()
         libraryRepository.addFolder(treeUri)
         workManager.enqueueUniqueWork(
             "index_$treeUri",

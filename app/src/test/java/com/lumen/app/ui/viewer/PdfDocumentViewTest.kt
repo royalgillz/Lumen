@@ -1,6 +1,8 @@
 package com.lumen.app.ui.viewer
 
 import android.app.Activity
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.RectF
 import android.os.Looper
@@ -36,14 +38,16 @@ class PdfDocumentViewTest {
     private val activity: Activity = Robolectric.buildActivity(Activity::class.java).setup().get()
     private val reported = mutableListOf<Int>()
     private var gliding = false
+    private val taps = mutableListOf<Any>()
+    private var shown = IntRange.EMPTY
 
     private fun view(w: Int = 1080, h: Int = 2000): PdfDocumentView = PdfDocumentView(activity).also {
         it.setListener(object : PdfDocumentView.Listener {
             override fun onPageChanged(currentPage: Int, totalPages: Int) { reported += currentPage }
-            override fun onSingleTap() = Unit
-            override fun onExternalLinkTap(uri: String) = Unit
-            override fun onInternalLinkTap(pageIndex: Int) = Unit
+            override fun onSingleTap() { taps += "page" }
+            override fun onLinkTap(target: LinkTarget) { taps += target }
             override fun onZoomChanged(zoom: Float) = Unit
+            override fun onPagesShown(pages: IntRange) { shown = pages }
             override fun onScrollActivityChanged(active: Boolean) { gliding = active }
         })
         activity.setContentView(it, ViewGroup.LayoutParams(w, h))
@@ -379,6 +383,147 @@ class PdfDocumentViewTest {
         assertEquals(0f, v.topOf(2, a4), 1f)
     }
 
+    private fun PdfDocumentView.tap(x: Float, y: Float) {
+        val t = SystemClock.uptimeMillis()
+        touch(MotionEvent.ACTION_DOWN, x, y, t, t)
+        touch(MotionEvent.ACTION_UP, x, y, t + 20, t)
+        idle(400)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun PdfDocumentView.linksOn(page: Int, vararg links: MuPdfPageRenderer.LinkInfo) {
+        val field = PdfDocumentView::class.java.getDeclaredField("linkCache").apply { isAccessible = true }
+        (field.get(this) as MutableMap<Int, List<MuPdfPageRenderer.LinkInfo>>)[page] = links.toList()
+    }
+
+    // @spec VIEW-LINK-005
+    @Test
+    fun aTapThatStopsAFling_followsNoLink() {
+        val v = view()
+        v.showPages(List(200) { a4 })
+        val target = LinkTarget.Address("https://a.org")
+        repeat(200) { v.linksOn(it, MuPdfPageRenderer.LinkInfo(RectF(0f, 0f, 595f, 842f), target)) }
+        idle(60_000)
+        v.drag(500f to 1900f, 500f to 1800f, 500f to 1500f, vy = -8000f)
+        assertTrue(gliding)
+        v.tap(500f, 1000f)
+        assertFalse(gliding)
+        assertEquals(emptyList<Any>(), taps)
+        v.tap(500f, 1000f)
+        assertEquals(listOf<Any>(target), taps)
+    }
+
+    // @spec VIEW-LINK-006, VIEW-LINK-007
+    @Test
+    fun aLinkLandsAtItsTarget_andBackIsWhereItWasTapped() {
+        val v = view()
+        v.showPages(List(20) { a4 })
+        v.zoomBy(2f)
+        idle(400)
+        v.drag(500f to 1500f, 500f to 1300f, 500f to 900f)
+        val left = v.position()!!
+        val page = v.currentPageIndex()
+
+        v.jumpToPage(9, animate = false, y = 300f)
+        assertEquals(9, v.currentPageIndex())
+        assertEquals(-300f * v.scale, v.topOf(9, a4), 1f)
+
+        v.returnTo(page, left)
+        val back = v.position()!!
+        assertEquals(left.zoom, back.zoom, 0.01f)
+        assertEquals(left.x, back.x, 0.1f)
+        assertEquals(left.y, back.y, 0.1f)
+        assertEquals(page, v.currentPageIndex())
+    }
+
+    // Half of the page is above the screen, so the page number moves on at the first touch.
+    // @spec VIEW-LINK-007
+    @Test
+    fun aLinksPage_countsAsShown_untilItIsGone() {
+        val v = view()
+        v.showPages(List(20) { a4 })
+        v.jumpToPage(9, animate = false, y = 600f)
+        assertEquals(9, v.currentPageIndex())
+        val place = v.position()
+        v.drag(500f to 1500f, 500f to 1480f, 500f to 1460f)
+        v.draw(Canvas(Bitmap.createBitmap(1080, 2000, Bitmap.Config.ARGB_8888)))
+        assertEquals(10, v.currentPageIndex())
+        assertTrue("$shown", 9 in shown)
+
+        v.jumpToPage(15, animate = false)
+        v.draw(Canvas(Bitmap.createBitmap(1080, 2000, Bitmap.Config.ARGB_8888)))
+        assertFalse(9 in shown)
+        v.returnTo(9, place)
+        assertEquals("still the page the link led to", 9, v.currentPageIndex())
+    }
+
+    // @spec VIEW-LINK-007
+    @Test
+    fun backToAPageAsItOpened_dropsTheZoomUsedMeanwhile() {
+        val v = view()
+        v.showPages(List(20) { a4 })
+        assertEquals(null, v.position())
+        v.jumpToPage(9, animate = false, y = 300f)
+        v.zoomBy(2f)
+        idle(400)
+        v.returnTo(0, null)
+        assertEquals(1f, v.currentZoom(), 0.001f)
+        assertEquals(0f, v.topOf(0, a4), 1f)
+    }
+
+    // The keyboard makes the view lower, and in this mode the page smaller.
+    // @spec VIEW-PAGE-008
+    @Test
+    fun theKeyboard_leavesTheFirstAndLastPageInPlace_inHorizontalMode() {
+        val v = view()
+        v.setScrollHorizontal(true)
+        v.showPages(List(4) { a4 })
+        for (page in listOf(0, 3)) {
+            v.jumpToPage(page, animate = false)
+            val before = v.tx to v.scale
+            for (h in listOf(1000, 2000)) {
+                v.layoutParams = v.layoutParams.apply { height = h }
+                idle(100)
+            }
+            assertEquals(before.first, v.tx, 1f)
+            assertEquals(before.second, v.scale, 0.001f)
+        }
+    }
+
+    // Pinching ends below 27 mm between the fingers, which most zoom-out pinches reach.
+    // @spec VIEW-ZOOM-002
+    @Test
+    fun thePageDoesNotJump_whenAPinchEnds() {
+        val v = view()
+        v.showPages(List(20) { a4 })
+        v.zoomBy(3f)
+        idle(400)
+        v.jumpToPage(5, animate = false)
+        val t = SystemClock.uptimeMillis()
+        fun fingers(action: Int, second: Float, at: Long) {
+            val props = Array(2) { MotionEvent.PointerProperties().apply { id = it; toolType = MotionEvent.TOOL_TYPE_FINGER } }
+            val coords = arrayOf(500f to 1900f, 500f to second).map { (x, y) ->
+                MotionEvent.PointerCoords().apply { this.x = x; this.y = y; pressure = 1f; size = 1f }
+            }.toTypedArray()
+            val e = MotionEvent.obtain(t, at, action, 2, props, coords, 0, 0, 1f, 1f, 0, 0, 0, 0)
+            v.dispatchTouchEvent(e)
+            e.recycle()
+        }
+        v.touch(MotionEvent.ACTION_DOWN, 500f, 1900f, t, t)
+        fingers(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), 300f, t + 10)
+        val steps = (300..1880 step 20).map { it.toFloat() }
+        var before = v.ty to v.scale
+        var pinched = false
+        steps.forEachIndexed { i, y ->
+            fingers(MotionEvent.ACTION_MOVE, y, t + 20 + i * 10L)
+            if (v.scale != before.second) pinched = true
+            // Without a change of zoom the page moves no further than the fingers' middle did.
+            else if (pinched) assertTrue("jumped ${v.ty - before.first} at $y", kotlin.math.abs(v.ty - before.first) <= 11f)
+            before = v.ty to v.scale
+        }
+        assertTrue(pinched)
+    }
+
     // The toolbar slides in during the page turn and makes the view lower.
     // @spec VIEW-PAGE-008
     @Test
@@ -445,6 +590,38 @@ class PdfDocumentViewTest {
 
         upright.jumpToPage(3, animate = false)
         assertEquals("the top of a page needs no place", null, upright.position())
+    }
+
+    // @spec VIEW-SESS-004, VIEW-LINK-006, VIEW-LINK-007
+    @Test
+    fun theNextView_opensAtTheTargetOfTheLastLink() {
+        val pages = List(20) { a4 }
+        val upright = view()
+        upright.showPages(pages)
+        upright.jumpToPage(9, animate = false, y = 600f)
+        val turned = view(w = 2000, h = 1000)
+        turned.setRenderer(null, 9, upright.position())
+        turned.showPages(pages)
+        assertEquals(9, turned.currentPageIndex())
+        assertEquals(-600f * turned.scale, turned.topOf(9, a4), 1f)
+        // The bar comes in over the first moments.
+        turned.layoutParams = turned.layoutParams.apply { height = 850 }
+        idle(50)
+        assertEquals(850, turned.height)
+        assertEquals(-600f * turned.scale, turned.topOf(9, a4), 1f)
+
+        // Several pages fit side by side, so the last one is not in the middle.
+        val wide = view(w = 2000, h = 1000)
+        wide.setScrollHorizontal(true)
+        wide.showPages(pages)
+        wide.jumpToPage(19, animate = false, y = 300f)
+        val narrow = view()
+        narrow.setScrollHorizontal(true)
+        narrow.setRenderer(null, 19, wide.position())
+        narrow.showPages(pages)
+        assertEquals(19, narrow.currentPageIndex())
+        narrow.returnTo(39, wide.position())
+        assertEquals("the file has fewer pages now", 19, narrow.currentPageIndex())
     }
 
     // @spec VIEW-SESS-004, VIEW-PAGE-001

@@ -80,13 +80,6 @@ class MainViewModel @Inject constructor(
     }
 
     init {
-        // PDFs from other apps leave 7 days after their last opening (LIB-EXT-004); a
-        // cheap no-op when none has expired. Bookmarks and reading positions stay.
-        // @spec LIB-EXT-015
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching { externalDocuments.forgetExpired(System.currentTimeMillis()) }
-        }
-
         // Orphaned-grant hygiene: a process death between keep-access's
         // grant-take and its row write can leave a held document grant that no
         // row references — undiscoverable by every release path, against
@@ -147,16 +140,22 @@ class MainViewModel @Inject constructor(
             val lastRescan = safRepository.lastAutoRescanAt.first()
             // A time in the future comes from a clock that was wrong.
             if (System.currentTimeMillis() - lastRescan !in 0..AUTO_RESCAN_INTERVAL_MS) {
-                indexLibraryUseCase()
+                // First: a folder that cannot be read resets it.
                 safRepository.setLastAutoRescanAt(System.currentTimeMillis())
+                indexLibraryUseCase()
+                externalDocuments.readUnfinished()
             }
         }
     }
 
-    /** Called at every activity start: the other app may have been updated meanwhile. */
-    // @spec LIB-EXT-027
+    /** Called at every activity start: Lumen can stay in memory for longer than 7 days, and
+     *  the other app may have been updated meanwhile. */
+    // @spec LIB-EXT-015, LIB-EXT-027
     fun checkExternalAccess() {
-        viewModelScope.launch(Dispatchers.IO + logFailure) { externalDocuments.dropUnreachable() }
+        viewModelScope.launch(Dispatchers.IO + logFailure) {
+            externalDocuments.forgetExpired(System.currentTimeMillis())
+            externalDocuments.dropUnreachable()
+        }
     }
 
     /** Persistable read grant for an external VIEW-intent PDF, when offered. */

@@ -45,7 +45,7 @@ import com.lumen.app.ui.theme.AmberAccent
 /** The lantern: it glows while Lumen reads PDFs, and a tap says how far it is. */
 // @spec SEARCH-STAT-001
 @Composable
-internal fun StatusLogo(isIndexing: Boolean, onClick: () -> Unit) {
+internal fun StatusLogo(isIndexing: Boolean, isPaused: Boolean, onClick: () -> Unit) {
     val glow = if (isIndexing) {
         rememberInfiniteTransition(label = "lantern").animateFloat(
             initialValue = 0.35f,
@@ -68,7 +68,11 @@ internal fun StatusLogo(isIndexing: Boolean, onClick: () -> Unit) {
             }
             .semantics {
                 contentDescription = "Index status"
-                stateDescription = if (isIndexing) "Reading your PDFs" else "Not reading"
+                stateDescription = when {
+                    isIndexing -> "Reading your PDFs"
+                    isPaused -> "Paused"
+                    else -> "Not reading"
+                }
             },
     ) {
         LumenBrandIcon(
@@ -82,7 +86,12 @@ internal fun StatusLogo(isIndexing: Boolean, onClick: () -> Unit) {
 
 /** "352 of 360 PDFs ready", and what the others are waiting for. */
 // @spec SEARCH-STAT-002
-internal fun indexStatusLines(statuses: List<String>, isIndexing: Boolean, hasFolders: Boolean = true): List<String> {
+internal fun indexStatusLines(
+    statuses: List<String>,
+    isIndexing: Boolean,
+    hasFolders: Boolean = true,
+    isPaused: Boolean = false,
+): List<String> {
     if (statuses.isEmpty()) return listOf(
         when {
             !isIndexing -> "No PDFs in your library yet"
@@ -99,6 +108,7 @@ internal fun indexStatusLines(statuses: List<String>, isIndexing: Boolean, hasFo
         else "$indexed of ${quantity(statuses.size, "PDF")} ready",
         if (waiting > 0) "$waiting still " + (if (isIndexing) "being read" else "to be read") else null,
         indexWarningLine(locked, failed),
+        if (isPaused) "Reading is paused" else null,
     )
 }
 
@@ -114,6 +124,7 @@ internal fun IndexStatusSheet(
     // Collected here only: the list changes with every file that is read.
     val documents by viewModel.documents.collectAsState()
     val folders by viewModel.folders.collectAsState()
+    val isPaused by viewModel.readingPaused.collectAsState()
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
@@ -122,7 +133,9 @@ internal fun IndexStatusSheet(
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
         ) {
-            val lines = documents?.let { docs -> indexStatusLines(docs.map { it.status }, isIndexing, hasFolders = folders?.isEmpty() != true) }.orEmpty()
+            val lines = documents?.let { docs -> 
+                indexStatusLines(docs.map { it.status }, isIndexing, hasFolders = folders?.isEmpty() != true, isPaused = isPaused)
+            }.orEmpty()
             Text(
                 lines.firstOrNull().orEmpty(),
                 style = MaterialTheme.typography.titleMedium,
@@ -135,10 +148,10 @@ internal fun IndexStatusSheet(
             Spacer(Modifier.height(16.dp))
             if (isIndexing) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-            } else if (folders?.isEmpty() == true) {
+            } else if (folders?.isEmpty() == true && !isPaused) {
                 Button(onClick = { onDismiss(); onAddFolder() }) { Text("Add a folder") }
             } else {
-                Button(onClick = { viewModel.checkFolders() }) { Text("Index now") }
+                Button(onClick = { viewModel.checkFolders() }) { Text(if (isPaused) "Resume" else "Index now") }
             }
             Spacer(Modifier.height(16.dp))
             Text(

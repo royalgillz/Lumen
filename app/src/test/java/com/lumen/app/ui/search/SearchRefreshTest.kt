@@ -91,7 +91,7 @@ class SearchRefreshTest {
             KeepExternalAccessUseCase(
                 app, db, db.externalOpenDao(), db.documentDao(), saf,
                 IndexExternalDocumentUseCase(work.workManager, db.documentDao()), external,
-                IndexLibraryUseCase(LibraryRepository(saf, db.documentDao()), work.workManager),
+                IndexLibraryUseCase(LibraryRepository(saf, db.documentDao()), work.workManager, external),
             ),
             external,
             appScope,
@@ -226,5 +226,29 @@ class SearchRefreshTest {
         assertEquals(0, seen.first())
         assertEquals(49, seen.last())
         assertEquals(4, seen.size)
+    }
+
+    // @spec SEARCH-SOME-004
+    @Test
+    fun pagesWithSomeOfTheWords_arriveWithTheEmptyList_andFollowTheLibrary() {
+        fun add(name: String, text: String) = runBlocking {
+            val id = db.documentDao().upsert(DocumentEntity(uri = "content://d/$name", filename = name, status = DocumentEntity.STATUS_INDEXED))
+            val page = db.pageDao().insert(PageEntity(docId = id, pageNumber = 0))
+            db.pageTextDao().insert(PageTextEntity(page, text, text))
+            id
+        }
+        val walrus = add("a.pdf", "a walrus")
+        repeat(3) { add("other$it.pdf", "something else") }
+        screen.launch { viewModel.results.collect {} }
+        val seen = mutableListOf<Int>()
+        viewModel.query.value = "walrus diet"
+        await("the search starts") { viewModel.isSearching.value }
+        screen.launch { viewModel.isSearching.collect { if (!it) seen += viewModel.someWords.value.size } }
+        await("and ends") { seen.isNotEmpty() }
+        assertEquals("no moment without them", 1, seen.first())
+        assertTrue(viewModel.results.value.isEmpty())
+
+        runBlocking { db.documentDao().delete(walrus) }
+        await("a removed PDF leaves") { viewModel.someWords.value.isEmpty() }
     }
 }

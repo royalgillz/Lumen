@@ -1,16 +1,14 @@
 package com.lumen.app.worker
 
 import android.app.ActivityManager
-import android.app.NotificationChannel
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.Context
-import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.DocumentsContract
-import androidx.core.app.NotificationCompat
 import androidx.hilt.work.HiltWorker
 import androidx.work.BackoffPolicy
 import androidx.work.CoroutineWorker
@@ -19,8 +17,6 @@ import androidx.work.OneTimeWorkRequest
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
-import com.lumen.app.MainActivity
-import com.lumen.app.R
 import com.lumen.app.data.db.dao.DocumentDao
 import com.lumen.app.data.db.dao.PageDao
 import com.lumen.app.data.db.entity.DocumentEntity
@@ -35,6 +31,7 @@ import dagger.assisted.AssistedInject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.io.FileNotFoundException
 import java.util.concurrent.TimeUnit
@@ -65,6 +62,16 @@ class IndexWorker @AssistedInject constructor(
     }
 
     private suspend fun runPass(): Result = withContext(Dispatchers.IO) {
+        // Left by a process that died: this pass has not begun on anything yet.
+        // @spec LIB-IDX-026
+        inputData.getString(KEY_FOLDER_URI)?.let { documentDao.stopReadingFolder(it) }
+        inputData.getString(KEY_EXTERNAL_DOC_URI)?.let { documentDao.stopReading(it) }
+
+        // One gate for everything that starts reading by itself.
+        // @spec LIB-IDX-026
+        if (libraryRepository.readingPaused.first()) return@withContext Result.success()
+        context.getSystemService(NotificationManager::class.java).cancel(PAUSED_NOTIFICATION_ID)
+
         // Single-document ephemeral mode: an external VIEW-intent doc whose
         // grant persists gets indexed alone, under a rolling TTL. No folder is
         // involved, so none of the folder machinery below may run.
@@ -102,6 +109,9 @@ class IndexWorker @AssistedInject constructor(
         val scanned = try {
             pdfScanner.scanTree(folderUri, skip = nested)
         } catch (e: Exception) {
+            // Its memory card can be back at the next start of the app, not only in six hours.
+            // @spec NAV-024
+            libraryRepository.setLastAutoRescanAt(0L)
             return@withContext Result.failure()
         }
         // @spec LIB-REN-015 — finish interrupted two-step case renames first, so
@@ -202,6 +212,9 @@ class IndexWorker @AssistedInject constructor(
             val done = documentIndexer.index(pdf, treeUri, redoBefore, ephemeralExpiresAt, textOnly)
             return if (done) Read.DONE else Read.TEXT_ONLY
         } catch (e: CancellationException) {
+            // Paused or stopped: the Library must not show it as being read for days.
+            // @spec LIB-IDX-026
+            withContext(NonCancellable) { documentDao.stopReading(uri) }
             throw e
         } catch (e: Throwable) {
             // Out of memory included: it belongs to this file, not to the app.
@@ -226,8 +239,8 @@ class IndexWorker @AssistedInject constructor(
     private suspend fun showProgress(text: String): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val process = ActivityManager.RunningAppProcessInfo().also(ActivityManager::getMyMemoryState)
-            if (foregroundRefused ||
-                process.importance > ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE
+            if (SystemClock.elapsedRealtime() > foregroundAllowedUntil && (foregroundRefused ||
+                    process.importance > ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE)
             ) {
                 return true
             }
@@ -237,8 +250,9 @@ class IndexWorker @AssistedInject constructor(
             true
         } catch (e: CancellationException) {
             throw e
-        } catch (_: IllegalStateException) {
-            foregroundRefused = true
+        } catch (e: IllegalStateException) {
+            // WorkManager throws one too for work that has just been stopped; that is no refusal.
+            foregroundRefused = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException
             false
         }
     }
@@ -309,46 +323,13 @@ class IndexWorker @AssistedInject constructor(
     }
 
     private fun buildForegroundInfo(text: String): ForegroundInfo {
-        ensureNotificationChannel()
-        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification)
-            // The launcher's own intent: any other would put a second Lumen over an open picker.
-            // @spec LIB-IDX-020
-            .setContentIntent(
-                PendingIntent.getActivity(
-                    applicationContext, 0,
-                    Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                        .setClass(applicationContext, MainActivity::class.java),
-                    PendingIntent.FLAG_IMMUTABLE,
-                )
-            )
-            .setContentTitle("Indexing PDFs")
-            .setContentText(text)
-            .setOngoing(true)
-            .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build()
-
+        val notification = readingNotification(
+            applicationContext, "Indexing PDFs", text, ReadingButton.PAUSE, ReadingButton.STOP,
+        )
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ForegroundInfo(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
             ForegroundInfo(NOTIFICATION_ID, notification)
-        }
-    }
-
-    private fun ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val mgr = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE)
-                as NotificationManager
-            if (mgr.getNotificationChannel(CHANNEL_ID) == null) {
-                mgr.createNotificationChannel(
-                    NotificationChannel(
-                        CHANNEL_ID,
-                        "PDF Indexing",
-                        NotificationManager.IMPORTANCE_LOW,
-                    ).apply { description = "Shows progress while Lumen indexes your PDFs" }
-                )
-            }
         }
     }
 
@@ -374,11 +355,13 @@ class IndexWorker @AssistedInject constructor(
         const val EPHEMERAL_TTL_MS = 7L * 24 * 60 * 60 * 1000
 
         private const val REDO_TAG = "redo:"
-        private const val CHANNEL_ID = "lumen_indexing"
         private const val NOTIFICATION_ID = 1001
 
         /** Android refused the foreground service in this process; don't ask again. */
         @Volatile private var foregroundRefused = false
+
+        /** Until then (elapsed realtime) Android allows it because the user tapped Resume. */
+        @Volatile internal var foregroundAllowedUntil = 0L
 
         // Linear backoff: the default doubles, and an index interrupted a dozen times
         // would sit still for hours while the app says "Indexing…".
@@ -402,11 +385,17 @@ class IndexWorker @AssistedInject constructor(
                 .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.SECONDS)
                 .build()
 
+        /** What [sameRedo] needs of the [tags] of a re-index; null for an ordinary pass. */
+        fun redoTag(tags: Set<String>): String? = tags.firstOrNull { it.startsWith(REDO_TAG) }
+
+        /** Whether work with these [tags] re-indexes a whole folder, not one document. */
+        fun redoesFolder(tags: Set<String>): Boolean = redoTag(tags)?.endsWith(' ') == true
+
         /** The re-index of [folderUri] that work with these [tags] was started for, once more;
          *  null for an ordinary pass. WorkManager tells the tags of waiting work, not its input. */
         // @spec LIB-IDX-010
         fun sameRedo(folderUri: Uri, tags: Set<String>): OneTimeWorkRequest? {
-            val redo = tags.firstOrNull { it.startsWith(REDO_TAG) }?.removePrefix(REDO_TAG) ?: return null
+            val redo = redoTag(tags)?.removePrefix(REDO_TAG) ?: return null
             return buildRequest(
                 folderUri,
                 onlyDocUri = redo.substringAfter(' ').ifEmpty { null },

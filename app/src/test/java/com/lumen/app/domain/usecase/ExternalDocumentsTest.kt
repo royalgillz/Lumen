@@ -20,6 +20,10 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.work.ExistingWorkPolicy
 import com.lumen.app.WorkManagerRule
 import com.lumen.app.data.db.LumenDatabase
+import com.lumen.app.domain.model.SearchFilters
+import com.lumen.app.data.db.entity.PageTextEntity
+import com.lumen.app.data.db.entity.PageEntity
+import com.lumen.app.data.db.FtsQuerySanitizer
 import com.lumen.app.data.db.dao.ExternalOpenDao
 import com.lumen.app.data.db.entity.BookmarkEntity
 import com.lumen.app.data.db.entity.DocumentEntity
@@ -93,7 +97,7 @@ class ExternalDocumentsTest {
         keep = KeepExternalAccessUseCase(
             context, db, db.externalOpenDao(), db.documentDao(), saf,
             IndexExternalDocumentUseCase(work.workManager, db.documentDao()), external,
-            IndexLibraryUseCase(LibraryRepository(saf, db.documentDao()), work.workManager),
+            IndexLibraryUseCase(LibraryRepository(saf, db.documentDao()), work.workManager, external),
         )
     }
 
@@ -142,8 +146,9 @@ class ExternalDocumentsTest {
         IndexExternalDocumentUseCase(work.workManager, db.documentDao()), keep, external,
         SaveToLumenPdfsUseCase(
             context, saf, LibraryRepository(saf, db.documentDao()), external, db.renameDao(),
-            IndexLibraryUseCase(LibraryRepository(saf, db.documentDao()), work.workManager),
+            IndexLibraryUseCase(LibraryRepository(saf, db.documentDao()), work.workManager, external),
         ),
+        IndexLibraryUseCase(LibraryRepository(saf, db.documentDao()), work.workManager, external),
         appScope,
     )
 
@@ -221,6 +226,32 @@ class ExternalDocumentsTest {
         // Lumen can stay in memory for longer than that.
         external.forgetExpired(now + 2 * IndexWorker.EPHEMERAL_TTL_MS)
         assertFalse(hasGrant(opening))
+    }
+
+    // @spec LIB-EXT-003, LIB-EXT-004, SEARCH-SOME-001
+    @Test
+    fun theSearch_findsATemporaryPdf_untilItsSevenDaysEnd() = runBlocking {
+        val now = System.currentTimeMillis()
+        val day = 24 * 60 * 60 * 1000L
+        suspend fun read(id: Long, text: String) =
+            db.pageTextDao().insert(PageTextEntity(db.pageDao().insert(PageEntity(docId = id, pageNumber = 0)), text, text))
+        read(row(mail, expiresAt = now + IndexWorker.EPHEMERAL_TTL_MS), "the walrus invoice")
+        repeat(4) { read(row("$tree/document/$it", treeUri = "$tree"), "an otter") }
+        opened(mail, at = now)
+        grant(mail)
+        val repository = SearchRepository(db.pageTextDao(), db.documentDao(), db.bookmarkDao(), Dispatchers.Default)
+        suspend fun search(query: String): List<String> {
+            val all = repository.search(query, FtsQuerySanitizer.sanitize(query)!!, SearchFilters())
+            return (all.results + repository.searchSomeWords(query, SearchFilters(), all)).map { it.uri }
+        }
+
+        external.forgetExpired(now + 6 * day)
+        for (query in listOf("walrus", "walrus invoice", "walrus passport")) assertEquals(query, listOf(mail), search(query))
+        assertTrue(hasGrant(mail))
+
+        external.forgetExpired(now + 7 * day + 1)
+        for (query in listOf("walrus", "walrus invoice", "walrus passport")) assertEquals(query, emptyList<String>(), search(query))
+        assertFalse(hasGrant(mail))
     }
 
     // @spec LIB-EXT-026, LIB-REC-007
@@ -341,6 +372,17 @@ class ExternalDocumentsTest {
         await("the viewer is sent to the library") { open.redirect.value != null }
     }
 
+    // @spec LIB-EXT-028, VIEW-EXT-003
+    @Test
+    fun handOverUserData_takesTheLastOpeningAlone() = runBlocking {
+        opened(doc("vol:Docs/a.pdf"), at = 9, persisted = false)
+        row(inLibrary, treeUri = tree.toString())
+
+        external.handOverUserData(tree.toString())
+
+        assertEquals(9L, db.documentDao().getByUri(inLibrary)!!.lastOpenedAt)
+    }
+
     // @spec LIB-EXT-028
     @Test
     fun handOverUserData_leavesAKeptPdfUntilItsTextIsRead() = runBlocking {
@@ -414,12 +456,10 @@ class ExternalDocumentsTest {
         row(inLibrary, treeUri = tree.toString(), size = 10)
         assertEquals(inLibrary, external.searchableCopyOf(Uri.parse(mail)))
         val id = db.documentDao().getByUri(inLibrary)!!.id
-        for (status in listOf(DocumentEntity.STATUS_PENDING, DocumentEntity.STATUS_ENCRYPTED)) {
+        for (status in listOf(DocumentEntity.STATUS_PENDING, DocumentEntity.STATUS_ENCRYPTED, DocumentEntity.STATUS_ERROR)) {
             db.documentDao().updateStatus(id, status)
             assertEquals("already in the library", inLibrary, external.searchableCopyOf(Uri.parse(mail)))
         }
-        db.documentDao().updateStatus(id, DocumentEntity.STATUS_ERROR)
-        assertNull(external.searchableCopyOf(Uri.parse(mail)))
         assertNull("size not known", external.searchableCopyOf(Uri.parse(doc("empty"))))
         assertNull(external.searchableCopyOf(Uri.parse(doc("gone"))))
     }
@@ -438,6 +478,23 @@ class ExternalDocumentsTest {
         db.documentDao().updateStatus(id, DocumentEntity.STATUS_INDEXED)
         external.handOverTo(tree.toString())
         assertEquals(listOf(doc("other")), db.documentDao().ephemeralDocuments().map { it.uri })
+    }
+
+    // @spec LIB-EXT-022
+    @Test
+    fun handOverTo_givesAFailedPdfToAFailedCopy_butNeverAReadableOne() = runBlocking {
+        Files.contents += mapOf("mail" to "same bytes", "vol:Docs/a.pdf" to "same bytes")
+        val id = row(mail, expiresAt = Long.MAX_VALUE, size = 10)
+        row(inLibrary, treeUri = tree.toString(), size = 10, status = DocumentEntity.STATUS_ERROR)
+        bookmark(mail, 3)
+
+        external.handOverTo(tree.toString())
+        assertNotNull("its text can be searched", db.documentDao().getByUri(mail))
+
+        db.documentDao().updateStatus(id, DocumentEntity.STATUS_ERROR)
+        external.handOverTo(tree.toString())
+        assertNull("listed once", db.documentDao().getByUri(mail))
+        assertEquals(setOf(3), notes(inLibrary).keys)
     }
 
     // @spec LIB-EXT-025, VIEW-EXT-012

@@ -65,7 +65,12 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         externalPdfRequestId = savedInstanceState?.getLong(KEY_EXTERNAL_PDF_REQUEST_ID) ?: 0L
         externalPdfName = savedInstanceState?.getString(KEY_EXTERNAL_PDF_NAME)
-        if (savedInstanceState == null) routeSearchEntry(intent)
+        // Opened from Android's list of recent apps, an activity that was closed gets its first
+        // intent once more.
+        // @spec NAV-025
+        val newDelivery = savedInstanceState == null &&
+            intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
+        if (newDelivery) routeSearchEntry(intent)
         // Dynamic "recent documents" shortcuts track library recency while the
         // activity is started — publishing from the background risks the
         // ShortcutManager rate limiter for no visible benefit.
@@ -82,7 +87,7 @@ class MainActivity : ComponentActivity() {
                 viewModel.shouldAskForNotifications.collect { if (it) askForNotificationsOnce() }
             }
         }
-        externalPdf.value = processExternalIntent(intent, newDelivery = savedInstanceState == null)
+        externalPdf.value = processExternalIntent(intent, newDelivery)
         // Android 8 always gives some view the focus. Without this it is the search field,
         // and the keyboard opens each time the user comes back to Lumen.
         // @spec SEARCH-UI-029

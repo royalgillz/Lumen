@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
+import androidx.compose.runtime.mutableStateListOf
 import androidx.lifecycle.viewModelScope
 import com.lumen.app.data.db.FtsQuerySanitizer
 import com.lumen.app.data.db.dao.BookmarkDao
@@ -27,6 +28,7 @@ import com.lumen.app.di.ApplicationScope
 import com.lumen.app.domain.model.ExternalAccessFeature
 import com.lumen.app.domain.usecase.ExternalDocuments
 import com.lumen.app.domain.usecase.IndexExternalDocumentUseCase
+import com.lumen.app.domain.usecase.IndexLibraryUseCase
 import com.lumen.app.domain.usecase.KeepExternalAccessUseCase
 import com.lumen.app.domain.usecase.SaveToLumenPdfsUseCase
 import com.lumen.app.ui.common.ThumbnailCache
@@ -82,6 +84,7 @@ class PdfViewerViewModel @Inject constructor(
     private val keepExternalAccessUseCase: KeepExternalAccessUseCase,
     private val externalDocuments: ExternalDocuments,
     private val saveToLumenPdfsUseCase: SaveToLumenPdfsUseCase,
+    private val indexLibrary: IndexLibraryUseCase,
     @ApplicationScope private val appScope: CoroutineScope,
 ) : AndroidViewModel(application) {
 
@@ -122,6 +125,7 @@ class PdfViewerViewModel @Inject constructor(
     private val externalRecordMutex = com.lumen.app.domain.model.ExternalOpensGate.mutex
     private var lastOpenedUri: String? = null
     private var lastOpenedPassword: String? = null
+    private var lastDelivery = 0L
 
     /** Display name from the screen's filename argument — for external opens it
      *  is the provider name MainActivity resolved while the grant was live. */
@@ -161,7 +165,19 @@ class PdfViewerViewModel @Inject constructor(
     fun takePosition(uri: String): PdfDocumentView.Position? =
         leftPosition?.takeIf { it.first == uri }?.second.also { leftPosition = null }
 
-    fun openDocument(uriString: String, password: String? = null, displayName: String = "") {
+    /** A link was followed from [place] on page [from] to page [to]. */
+    class FollowedLink(val from: Int, val place: PdfDocumentView.Position?, val to: Int)
+
+    /** The links followed inside the document, the last one last. */
+    // @spec VIEW-LINK-007
+    val followedLinks = mutableStateListOf<FollowedLink>()
+
+    /** [delivery] tells a new opening by another app from a rotation, which opens nothing. */
+    fun openDocument(
+        uriString: String, password: String? = null, displayName: String = "", delivery: Long = lastDelivery,
+    ) {
+        val deliveredAgain = delivery != lastDelivery
+        lastDelivery = delivery
         if (displayName.isNotBlank()) lastDisplayName = displayName
         openJob?.cancel()
         val parsedUri = try {
@@ -174,6 +190,7 @@ class PdfViewerViewModel @Inject constructor(
         if (uriString == lastOpenedUri && password == lastOpenedPassword &&
             _documentState.value is DocumentState.Loaded) {
             reloadIfReplaced()
+            if (deliveredAgain) recordOpen(parsedUri, locked = !password.isNullOrEmpty())
             return
         }
         // Different document reusing this ViewModel (launchSingleTop replaces the
@@ -186,6 +203,7 @@ class PdfViewerViewModel @Inject constructor(
             releaseUnrecordedExternalGrant()
             resumePage = null
             lastViewedPage = -1
+            followedLinks.clear()
             savePageJob?.cancel()
             resetSearch()
             // The offer banner belongs to the outgoing document.
@@ -230,74 +248,7 @@ class PdfViewerViewModel @Inject constructor(
                     // VIEW-intent open and is recorded in external_opens, with
                     // grants released for anything pruned past the cap.
                     // @spec LIB-REC-001
-                    appScope.launch {
-                        runCatching {
-                            val uriStr = parsedUri.toString()
-                            val locked = !password.isNullOrEmpty()
-                            // Another app can hand over a PDF Lumen already has under a
-                            // new address. Looked up before the lock: it reads whole files.
-                            // @spec VIEW-EXT-011
-                            val copy = if (ExternalAccessFeature.OFFERS_ENABLED &&
-                                documentDao.getByUri(uriStr) == null &&
-                                libraryUriForSameDocument(uriStr) == null
-                            ) {
-                                runCatching { externalDocuments.searchableCopyOf(parsedUri) }.getOrNull()
-                            } else {
-                                null
-                            }
-                            externalRecordMutex.withLock {
-                                val now = System.currentTimeMillis()
-                                val updated = documentDao.markOpened(uriStr, now)
-                                if (updated == 0) {
-                                    // A VIEW intent can carry the tree-less document
-                                    // form of a file the library stores tree-form —
-                                    // exact-string markOpened misses it. Match by
-                                    // provider identity (authority + document id) and
-                                    // go on there instead of double-recording the
-                                    // same file as an external open.
-                                    // @spec VIEW-EXT-002
-                                    val libraryUri = libraryUriForSameDocument(uriStr)
-                                    // Permission that survives a restart is worth more than a
-                                    // lent one: the copy then comes here instead.
-                                    // @spec VIEW-EXT-011
-                                    val lentCopy = copy != null && safRepository.hasPersistedRead(parsedUri) &&
-                                        documentDao.getByUri(copy)?.ephemeralExpiresAt != null &&
-                                        !safRepository.hasPersistedRead(Uri.parse(copy))
-                                    // Reconciliation requires the grant of the folder
-                                    // that owns the row to be ALIVE: library rows
-                                    // survive tree-grant loss, and releasing the
-                                    // doc-form grant on the strength of a dead tree
-                                    // would destroy the one access path that works —
-                                    // including a grant the user kept seconds ago.
-                                    // @spec LIB-EXT-018
-                                    val target = libraryUri?.takeIf {
-                                        safRepository.hasPersistedPermission(
-                                            Uri.parse(it.substringBefore("/document/"))
-                                        )
-                                    } ?: copy?.takeIf { !lentCopy && documentDao.getByUri(it) != null }
-                                    if (target == null) {
-                                        // No library row — or covered on paper only
-                                        // (dead tree grant): the external era stays,
-                                        // and the doc-form grant with it. The
-                                        // library row's own recency still bumps so
-                                        // the surfaces agree the doc was read.
-                                        if (libraryUri != null) documentDao.markOpened(libraryUri, now)
-                                        recordExternalOpen(parsedUri, uriStr, now, locked)
-                                        if (copy != null && lentCopy) externalDocuments.handOver(copy, uriStr)
-                                    } else {
-                                        // The page this address opened on must not replace
-                                        // the one the copy offers to resume.
-                                        if (openedUri.value == uriStr) savePageJob?.cancel()
-                                        externalDocuments.handOver(uriStr, target)
-                                        externalDocuments.markOpened(target, now)
-                                        // Reopening it there would ask for the password
-                                        // a second time.
-                                        if (!locked) redirectToCopy(uriStr, target)
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    recordOpen(parsedUri, locked = !password.isNullOrEmpty())
                 }
                 MuPdfPageRenderer.OpenResult.NeedsPassword -> {
                     // A superseded open (open() is NonCancellable, so a cancelled
@@ -390,6 +341,9 @@ class PdfViewerViewModel @Inject constructor(
             ThumbnailCache.forget(uri)
             withContext(Dispatchers.Main) {
                 resetSearch()
+                // Places in the old file.
+                // @spec VIEW-LINK-007
+                followedLinks.clear()
                 _documentState.value = DocumentState.Loading
                 retry()
             }
@@ -410,6 +364,89 @@ class PdfViewerViewModel @Inject constructor(
             currentRenderer.also { currentRenderer = null }
         }
         prior?.close()
+    }
+
+    /** Counts an opening of [parsedUri]; [locked] when a password opened it. */
+    // @spec LIB-REC-001, LIB-EXT-004
+    private fun recordOpen(parsedUri: Uri, locked: Boolean) {
+        appScope.launch {
+            runCatching {
+                val uriStr = parsedUri.toString()
+                // Another app can hand over a PDF Lumen already has under a
+                // new address. Looked up before the lock: it reads whole files.
+                // @spec VIEW-EXT-011
+                val copy = if (ExternalAccessFeature.OFFERS_ENABLED &&
+                    documentDao.getByUri(uriStr) == null &&
+                    libraryUriForSameDocument(uriStr) == null
+                ) {
+                    runCatching { externalDocuments.searchableCopyOf(parsedUri) }.getOrNull()
+                } else {
+                    null
+                }
+                externalRecordMutex.withLock {
+                    val now = System.currentTimeMillis()
+                    val updated = documentDao.markOpened(uriStr, now)
+                    if (updated == 0) {
+                        // A VIEW intent can carry the tree-less document
+                        // form of a file the library stores tree-form —
+                        // exact-string markOpened misses it. Match by
+                        // provider identity (authority + document id) and
+                        // go on there instead of double-recording the
+                        // same file as an external open.
+                        // @spec VIEW-EXT-002
+                        val libraryUri = libraryUriForSameDocument(uriStr)
+                        // Permission that survives a restart is worth more than a
+                        // lent one: the copy then comes here instead.
+                        // @spec VIEW-EXT-011
+                        val lentCopy = copy != null && safRepository.hasPersistedRead(parsedUri) &&
+                            documentDao.getByUri(copy)?.ephemeralExpiresAt != null &&
+                            !safRepository.hasPersistedRead(Uri.parse(copy))
+                        // Reconciliation requires the grant of the folder
+                        // that owns the row to be ALIVE: library rows
+                        // survive tree-grant loss, and releasing the
+                        // doc-form grant on the strength of a dead tree
+                        // would destroy the one access path that works —
+                        // including a grant the user kept seconds ago.
+                        // @spec LIB-EXT-018
+                        val target = libraryUri?.takeIf {
+                            safRepository.hasPersistedPermission(
+                                Uri.parse(it.substringBefore("/document/"))
+                            )
+                        } ?: copy?.takeIf { !lentCopy && documentDao.getByUri(it) != null }
+                        if (target == null) {
+                            // No library row — or covered on paper only
+                            // (dead tree grant): the external era stays,
+                            // and the doc-form grant with it. The
+                            // library row's own recency still bumps so
+                            // the surfaces agree the doc was read.
+                            if (libraryUri != null) documentDao.markOpened(libraryUri, now)
+                            recordExternalOpen(parsedUri, uriStr, now, locked)
+                            if (copy != null && lentCopy) externalDocuments.handOver(copy, uriStr)
+                        } else {
+                            // The page this address opened on must not replace
+                            // the one the copy offers to resume.
+                            if (openedUri.value == uriStr) savePageJob?.cancel()
+                            externalDocuments.handOver(uriStr, target)
+                            externalDocuments.markOpened(target, now)
+                            if (!locked) {
+                                redirectToCopy(uriStr, target)
+                            } else if (openedUri.value == uriStr &&
+                                documentDao.getByUri(target)?.ephemeralExpiresAt != null
+                            ) {
+                                // It stays here, or the password would be asked again; and it
+                                // can still be saved for good.
+                                // @spec VIEW-EXT-013
+                                _externalAccess.value = ExternalAccessUi(
+                                    uriStr, lastDisplayName.ifBlank { "PDF" }, persisted = true,
+                                    coveredByLibrary = safRepository.anyLiveLibraryTreeCovers(uriStr),
+                                    offer = ExternalAccessOffer.NONE,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -523,8 +560,8 @@ class PdfViewerViewModel @Inject constructor(
      * checked at record time — never inferred from intent flags. A persisted
      * open feeds the rolling-TTL ephemeral indexer, except when a library
      * folder covers the document (its index rows are the folder pass's job —
-     * a second, ephemeral row would double-list the file in search) or a password
-     * ([locked]) opened it: Lumen doesn't store the text of protected PDFs.
+     * a second, ephemeral row would double-list the file in search). When a
+     * password opened it ([locked]), only its name and status are stored.
      */
     // @spec LIB-EXT-001, LIB-EXT-007, LIB-EXT-016, VIEW-EXT-003
     private suspend fun recordExternalOpen(parsedUri: Uri, uriStr: String, now: Long, locked: Boolean) {
@@ -548,13 +585,13 @@ class PdfViewerViewModel @Inject constructor(
         )
         // @spec LIB-REC-007, LIB-EXT-019
         pruned.forEach { externalDocuments.forget(it) }
-        // A protected PDF the user kept has a row without text; it lasts 7 days too.
+        // Also a row that is not read now: a protected PDF, or while reading is paused.
         // @spec LIB-EXT-004
-        if (locked && persisted) {
+        if (persisted) {
             documentDao.setEphemeralExpiry(uriStr, now + IndexWorker.EPHEMERAL_TTL_MS)
         }
         // @spec LIB-EXT-021
-        if (ExternalAccessFeature.OFFERS_ENABLED && persisted && !covered && !locked) {
+        if (ExternalAccessFeature.OFFERS_ENABLED && persisted && !covered) {
             // Rolling TTL: an indexed ephemeral row just gets its 7-day window
             // restamped; anything else enqueues the single-document pass.
             // @spec LIB-EXT-016
@@ -566,6 +603,11 @@ class PdfViewerViewModel @Inject constructor(
             }
         }
         if (covered) {
+            // New since the last check, which may be hours away.
+            // @spec VIEW-EXT-003
+            if (libraryUriForSameDocument(uriStr) == null) {
+                safRepository.liveLibraryTreeCovering(uriStr)?.let { indexLibrary.again(Uri.parse(it)) }
+            }
             // A covering folder arrived after this doc was ephemeral-indexed:
             // drop the doc-form row now rather than waiting out its TTL — the
             // tree-form row serves search, and two rows double-list every hit.
@@ -860,7 +902,7 @@ class PdfViewerViewModel @Inject constructor(
             // that matched in FTS but has no drawable rects is skipped — unless the reader
             // tapped that very page.
             // @spec VIEW-SESS-001
-            val startPage = preferredPage?.takeIf { it in pages } ?: pages.first()
+            val startPage = preferredPage?.let { page -> pages.firstOrNull { it >= page } } ?: pages.first()
             val startIdx = pages.indexOf(startPage)
             var landed = false
             for (off in 0 until pages.size) {
@@ -1260,7 +1302,7 @@ class PdfViewerViewModel @Inject constructor(
 }
 
 /** What the viewer shows of a decided offer: only keeping the single file, and nothing for a
- *  PDF opened with a password, which Lumen would not index. */
+ *  PDF opened with a password, whose text Lumen would not store. */
 // @spec LIB-EXT-007, LIB-EXT-021
 internal fun presentedOffer(decided: ExternalAccessOffer, locked: Boolean): ExternalAccessOffer =
     if (locked || decided == ExternalAccessOffer.NONE) ExternalAccessOffer.NONE else ExternalAccessOffer.KEEP_FILE

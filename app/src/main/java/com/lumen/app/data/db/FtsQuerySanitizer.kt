@@ -40,6 +40,15 @@ object FtsQuerySanitizer {
         }
     }
 
+    /** An expression for pages holding at least one of [phrases] (as [parsePhrases] returns
+     *  them). Each is one phrase to FTS4: OR binds looser than a space only in one of its two
+     *  syntaxes, so a word with a symbol in it ("R&D") is quoted. */
+    // @spec SEARCH-SOME-002
+    fun anyOf(phrases: List<List<String>>): String = phrases.joinToString(" OR ") { phrase ->
+        if (phrase.size == 1 && NormalizedMatcher.termsOf(phrase[0]).size == 1) prefixTerm(phrase[0])
+        else phrase.joinToString(" ", prefix = "\"", postfix = "\"") { prefixTerm(it) }
+    }
+
     /** Whether [input] is worth searching for; every screen asks here. */
     // @spec SEARCH-QRY-005
     fun canSearch(input: String): Boolean = sanitize(input) != null
@@ -80,6 +89,6 @@ object FtsQuerySanitizer {
 
     /** FTS metacharacters, `/`, and what ends a sentence: "visa?" is the word visa, not a
      *  name with a symbol in it like C++. */
-    private val SEPARATORS = Regex("""["*()^/?!;？！；]""")
+    internal val SEPARATORS = Regex("""["*()^/?!;？！；]""")
     private val WHITESPACE = Regex("\\s+")
 }

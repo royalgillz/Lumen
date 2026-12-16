@@ -29,4 +29,9 @@ data class SearchResult(
     // The same for all matching pages of the document, also those the list has no room for.
     val docHitCount: Int = 0,
     val docPageCount: Int = 0,
+    // Set when the page has only some of the words.
+    val someWords: SomeWords? = null,
 )
+
+/** [found] are the words of the query to look for on the page, [missing] those it does not have. */
+data class SomeWords(val found: String, val missing: List<String>)

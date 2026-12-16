@@ -11,6 +11,7 @@ import com.lumen.app.data.db.dao.PageTextDao
 import com.lumen.app.data.db.dao.SearchDocumentRow
 import com.lumen.app.data.db.entity.DocumentEntity
 import com.lumen.app.data.text.NormalizedMatcher
+import com.lumen.app.data.text.QueryQuotes
 import com.lumen.app.data.text.SnippetBuilder
 import com.lumen.app.data.text.TextNormalizer
 import com.lumen.app.di.ComputeDispatcher
@@ -18,6 +19,7 @@ import com.lumen.app.domain.model.DocumentTitles
 import com.lumen.app.domain.model.ScorerVariant
 import com.lumen.app.domain.model.SearchFilters
 import com.lumen.app.domain.model.SearchResult
+import com.lumen.app.domain.model.SomeWords
 import com.lumen.app.domain.model.SortOrder
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -163,7 +165,9 @@ class SearchRepository @Inject constructor(
         // token may appear anywhere in the folded basename, while a quoted phrase
         // must appear adjacently.
         // @spec SEARCH-QRY-004
-        val filenameMatches = if (filters.ocrOnly || queryPhrases.isEmpty()) {
+        // Names are kept without the extension, so one that is typed goes too.
+        val namePhrases = FtsQuerySanitizer.parsePhrases(rawQuery.replace(PDF_EXTENSION, "")).distinct()
+        val filenameMatches = if (filters.ocrOnly || namePhrases.isEmpty()) {
             emptyList()
         } else {
             // Only the pages that stay in the list however many filename and note rows
@@ -172,13 +176,18 @@ class SearchRepository @Inject constructor(
                 .mapTo(HashSet()) { it.document.id }
             documents.filter { row ->
                 row.id !in shownDocIds && nameMatchTargets(row).let { targets ->
-                    queryPhrases.all { phrase -> targets.any { nameContains(it, phrase) } }
+                    namePhrases.all { phrase -> targets.any { nameContains(it, phrase) } }
                 }
             }
         }
         val filenameSorted = when (filters.sortOrder) {
             SortOrder.RELEVANCE, SortOrder.FILENAME -> filenameMatches.sortedBy { it.filename.lowercase() }
             SortOrder.MOST_RECENT -> filenameMatches.sortedByDescending { it.indexedAt ?: 0L }
+        }.let { sorted ->
+            // The list is cut: the file whose whole name was typed must be in it.
+            // @spec SEARCH-QRY-017
+            val typed = TextNormalizer.normalize(rawQuery.replace("\"", "").trim())
+            sorted.sortedByDescending { TextNormalizer.normalize(it.filename) == typed }
         }
 
         // Bookmark notes live outside both FTS tables; they get the same
@@ -257,29 +266,16 @@ class SearchRepository @Inject constructor(
                     docPageCount = hitsAndPages[row.docId]?.second ?: 0,
                 )
             })
-            addAll(contentShown.map { (page, document, rank) ->
-                SearchResult(
-                    // Page-granularity results: the stable row key is the page id.
-                    lineId = page.pageId,
-                    docId = document.id,
-                    uri = document.uri,
-                    filename = document.filename,
-                    displayTitle = DocumentTitles.displayTitle(
-                        document.customTitle, document.derivedTitle, document.filename,
-                    ),
-                    pageNumber = page.pageNumber,
-                    lineNumber = 0,
-                    snippet = "", // filled from original text below, displayed rows only
-                    isOcr = page.isOcr,
-                    folderName = treeUriToFolderName(document.treeUri, document.uri),
-                    isFilenameMatch = false,
+            addAll(contentShown.map { hit ->
+                // The snippet is filled from original text below, displayed rows only.
+                pageResult(hit).copy(
                     // The viewer computes exact rects itself and starts at the first
                     // occurrence — a per-line rank could never index token rects
                     // reliably (a line with two hits is one FTS row).
                     occurrenceOnPage = 0,
-                    hitCount = rank.rawHits,
-                    docHitCount = hitsAndPages.getValue(document.id).first,
-                    docPageCount = hitsAndPages.getValue(document.id).second,
+                    hitCount = hit.rank.rawHits,
+                    docHitCount = hitsAndPages.getValue(hit.document.id).first,
+                    docPageCount = hitsAndPages.getValue(hit.document.id).second,
                 )
             })
             addAll(filenameRows.drop(FILENAME_LEAD_LIMIT))
@@ -290,6 +286,120 @@ class SearchRepository @Inject constructor(
             contentSorted.size + filenameSorted.size + noteSorted.size > results.size
         return@withContext Output(results, truncated)
     }
+
+    /**
+     * The best pages that hold only some of the words of [rawQuery]; none where they would
+     * not help: for one word, a quoted phrase, a sorted list, or when [exact] is full.
+     */
+    // @spec SEARCH-SOME-001, SEARCH-SOME-002, SEARCH-SOME-003
+    suspend fun searchSomeWords(
+        rawQuery: String,
+        filters: SearchFilters,
+        exact: Output,
+    ): List<SearchResult> = withContext(computeDispatcher) {
+        if (exact.isTruncated || filters.sortOrder != SortOrder.RELEVANCE ||
+            QueryQuotes.segments(rawQuery).any { it.quoted }
+        ) return@withContext emptyList()
+        val typedWords = rawQuery.replace(FtsQuerySanitizer.SEPARATORS, " ").split(WHITESPACE)
+            .flatMap { typed ->
+                val phrases = FtsQuerySanitizer.parsePhrases(typed)
+                phrases.map { QueryWord(if (phrases.size == 1) typed.trim { c -> c in PUNCTUATION } else it.joinToString(""), it) }
+            }
+            .distinctBy { it.phrase }
+            // A symbol such as ">=" is in no index.
+            .filter { word -> word.phrase.any { NormalizedMatcher.termsOf(it).isNotEmpty() } }
+        // One Latin letter starts a word on nearly every page.
+        val words = typedWords.filterNot {
+            it.phrase.size == 1 && it.phrase[0].length == 1 && !it.phrase[0][0].isDigit() &&
+                !TextNormalizer.isUnspaced(it.phrase[0].codePointAt(0))
+        }
+        if (words.size < 2) return@withContext emptyList()
+
+        val treeUris = documentDao.distinctTreeUris().filter { treeUriToFolderId(it) in filters.folderIds }
+        if (filters.folderIds.isNotEmpty() && treeUris.isEmpty()) return@withContext emptyList()
+        val filterByFolder = if (filters.folderIds.isEmpty()) 0 else 1
+        val minIndexedAt = filters.indexedWithin.cutoffMillis()
+        suspend fun pages(words: List<QueryWord>, limit: Int) = pageTextDao.searchPages(
+            query = FtsQuerySanitizer.anyOf(words.map { it.phrase }),
+            filterByFolder = filterByFolder,
+            treeUris = treeUris,
+            ocrOnly = if (filters.ocrOnly) 1 else 0,
+            minIndexedAt = minIndexedAt,
+            limit = limit,
+        )
+
+        // Any row tells how many pages hold each word.
+        val stats = pages(words, limit = 1).firstOrNull()?.let { SearchRanking.parse(it.matchInfo) }
+            ?.takeIf { it.phraseDf.size == words.size } ?: return@withContext emptyList()
+        val pagesWith = words.indices.associate { words[it] to stats.phraseDf[it] }
+        val common = words.filter { pagesWith.getValue(it) * 2 > stats.rowCount }.toSet()
+        // Rarest first, as many as fit in what a search ranks: past that, FTS4 would hand
+        // over the newest pages and not the best.
+        val used = mutableListOf<QueryWord>()
+        // The viewer cannot search for a single digit, so that only helps to rank.
+        // @spec SEARCH-SOME-005
+        val (digits, rare) = (words - common).filter { pagesWith.getValue(it) > 0 }
+            .sortedBy { pagesWith.getValue(it) }.partition { !FtsQuerySanitizer.canSearch(it.typed) }
+        if (rare.isEmpty()) return@withContext emptyList()
+        for (word in rare + digits) {
+            if (used.isNotEmpty() && (used + word).sumOf { pagesWith.getValue(it) } > MATCH_LIMIT) break
+            used += word
+        }
+        val searchable = used.indices.filter { used[it] in rare }
+
+        val documents = pageTextDao.searchDocuments(filterByFolder, treeUris, minIndexedAt).associateBy { it.id }
+        val listed = exact.results.mapTo(HashSet()) { it.lineId }
+        val best = pages(used, MATCH_LIMIT).filter { it.pageId !in listed }.mapNotNull { page ->
+            val document = documents[page.docId] ?: return@mapNotNull null
+            val match = SearchRanking.parse(page.matchInfo)
+            if (match != null && searchable.none { match.phraseTf[it] > 0 }) return@mapNotNull null
+            val score = SearchRanking.score(match, nameBoost = 0.0, ScorerVariant.BM25)
+            // More of the words first: BM25 alone can put a short page with one word over a long one with two.
+            (match?.phraseTf?.count { it > 0 } ?: 0) to
+                ContentHit(page, document, RankedRow(score, match?.totalHits ?: 0, document.filename, page.pageNumber))
+        }.sortedWith(compareByDescending<Pair<Int, ContentHit>> { it.first }.thenBy(SearchRanking.orderComparator()) { it.second.rank })
+            .take(SOME_WORDS_LIMIT).map { it.second }
+
+        val textById = pageTextDao.textsForPages(best.map { it.page.pageId }).associate { it.pageId to it.text }
+        best.mapNotNull { hit ->
+            val text = textById[hit.page.pageId] ?: return@mapNotNull null
+            val spans = typedWords.associateWith { NormalizedMatcher.findMatches(text, listOf(it.phrase.flatMap(NormalizedMatcher::termsOf))) }
+            val found = used.filter { spans.getValue(it).isNotEmpty() }
+            val missing = typedWords.filter { spans.getValue(it).isEmpty() }
+            // Around the rarest word: the first one on the page is often a word like "to".
+            val snippet = SnippetBuilder.build(
+                text, found.flatMap { spans.getValue(it) }, around = found.firstOrNull()?.let { spans.getValue(it).first() },
+            )
+            pageResult(hit).copy(
+                snippet = snippet.text,
+                snippetHighlights = snippet.highlights,
+                someWords = SomeWords(
+                    found = found.ifEmpty { used }.joinToString(" ") { it.typed },
+                    missing = (missing - common).ifEmpty { missing }.map { it.typed },
+                ),
+            )
+        }
+    }
+
+    /** One word as the user [typed] it, and as [FtsQuerySanitizer.parsePhrases] reads it. */
+    private data class QueryWord(val typed: String, val phrase: List<String>)
+
+    /** The result row of a page, still without its snippet and counts. */
+    private fun pageResult(hit: ContentHit) = SearchResult(
+        // Page-granularity results: the stable row key is the page id.
+        lineId = hit.page.pageId,
+        docId = hit.document.id,
+        uri = hit.document.uri,
+        filename = hit.document.filename,
+        displayTitle = DocumentTitles.displayTitle(
+            hit.document.customTitle, hit.document.derivedTitle, hit.document.filename,
+        ),
+        pageNumber = hit.page.pageNumber,
+        lineNumber = 0,
+        snippet = "",
+        isOcr = hit.page.isOcr,
+        folderName = treeUriToFolderName(hit.document.treeUri, hit.document.uri),
+    )
 
     /**
      * Second phase of the search: snippets come from ORIGINAL page text (the
@@ -388,6 +498,15 @@ class SearchRepository @Inject constructor(
         /** Keeps note rows' synthetic negative keys clear of the filename
          *  rows' -docId keys. */
         const val NOTE_KEY_OFFSET = 1_000_000_000L
+
+        /** How many pages with only some of the words are listed. */
+        const val SOME_WORDS_LIMIT = 10
+
+        val WHITESPACE = Regex("\\s+")
+        val PDF_EXTENSION = Regex("""(?<=[^\s"]\s?)\.pdf(?!\S*\w)""", RegexOption.IGNORE_CASE)
+
+        /** What stands around a typed word but is not part of it. */
+        const val PUNCTUATION = ",.;:!?()[]\"'“”‘’"
     }
 
     // @spec SEARCH-UI-007

@@ -84,6 +84,10 @@ class LibraryViewModel @Inject constructor(
         .map { infos -> infos.any { !it.state.isFinished } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
+    // @spec LIB-IDX-026
+    val readingPaused: StateFlow<Boolean> = libraryRepository.readingPaused
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
     val lostPermissionFolders: StateFlow<Set<Uri>> = libraryRepository.lostPermissionFolders
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
 
@@ -129,7 +133,11 @@ class LibraryViewModel @Inject constructor(
     /** Looks for new and changed PDFs; what is read already is not read again. */
     // @spec SEARCH-STAT-003
     fun checkFolders() {
-        appScope.launch { indexLibrary(ExistingWorkPolicy.REPLACE) }
+        appScope.launch {
+            indexLibrary.resume()
+            indexLibrary(ExistingWorkPolicy.REPLACE)
+            externalDocuments.readUnfinished()
+        }
     }
 
     // @spec LIB-IDX-016
@@ -140,11 +148,7 @@ class LibraryViewModel @Inject constructor(
                 _notice.value = UNREADABLE_FOLDER
                 return@launch
             }
-            workManager.enqueueUniqueWork(
-                "index_$parsed",
-                ExistingWorkPolicy.REPLACE,
-                IndexWorker.buildRequest(parsed, force = true),
-            )
+            indexLibrary.reindex(parsed)
         }
     }
 
@@ -343,7 +347,12 @@ class LibraryViewModel @Inject constructor(
                     "index_$folder" to IndexWorker.buildRequest(folder, force = true, onlyDocUri = doc.uri)
                 doc.ephemeralExpiresAt != null && safRepository.mayRead(Uri.parse(doc.uri)) ->
                     "index_external_${doc.uri}" to
-                        IndexWorker.buildExternalRequest(Uri.parse(doc.uri), doc.filename, force = true)
+                        // Not an opening: the 7 days go on as they are.
+                        // @spec LIB-EXT-014
+                        IndexWorker.buildExternalRequest(
+                            Uri.parse(doc.uri), doc.filename, force = true,
+                            openedAt = doc.ephemeralExpiresAt - IndexWorker.EPHEMERAL_TTL_MS,
+                        )
                 // Nothing could read it again, so it keeps what it has.
                 else -> {
                     _notice.value = if (folder != null) UNREADABLE_FOLDER else {
@@ -356,6 +365,8 @@ class LibraryViewModel @Inject constructor(
             if (documentDao.getById(doc.id)?.status != DocumentEntity.STATUS_INDEXED) {
                 libraryRepository.requestReindex(doc.id)
             }
+            // @spec LIB-IDX-026
+            indexLibrary.resume()
             // After a running pass, not dropped in its favour: that pass has already
             // decided which files it will read.
             workManager.enqueueUniqueWork(name, ExistingWorkPolicy.APPEND_OR_REPLACE, request)

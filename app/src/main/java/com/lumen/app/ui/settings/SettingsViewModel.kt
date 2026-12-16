@@ -6,7 +6,6 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import androidx.work.ExistingWorkPolicy
 import androidx.work.WorkManager
 import androidx.work.await
 import com.lumen.app.data.db.dao.DocumentDao
@@ -22,6 +21,7 @@ import com.lumen.app.ui.library.alreadyIncludedMessage
 import com.lumen.app.ui.navigation.NavLayoutMode
 import com.lumen.app.ui.theme.ThemeMode
 import com.lumen.app.domain.usecase.AddFolderUseCase
+import com.lumen.app.domain.usecase.IndexLibraryUseCase
 import com.lumen.app.domain.usecase.RemoveFolderUseCase
 import com.lumen.app.worker.IndexWorker
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -52,6 +52,7 @@ class SettingsViewModel @Inject constructor(
     private val workManager: WorkManager,
     private val safRepository: SafRepository,
     private val pdfScanner: PdfScanner,
+    private val indexLibrary: IndexLibraryUseCase,
     @ApplicationScope private val appScope: CoroutineScope,
 ) : ViewModel() {
 
@@ -182,13 +183,7 @@ class SettingsViewModel @Inject constructor(
                 _notice.value = UNREADABLE_FOLDER
                 return@launch
             }
-            workManager.enqueueUniqueWork(
-                "index_$treeUri",
-                ExistingWorkPolicy.REPLACE,
-                // force = true so re-index actually re-processes already-indexed docs,
-                // not just new/changed ones.
-                IndexWorker.buildRequest(treeUri, force = true),
-            )
+            indexLibrary.reindex(treeUri)
         }
     }
 }

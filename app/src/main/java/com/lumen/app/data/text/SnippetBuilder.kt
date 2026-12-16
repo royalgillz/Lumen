@@ -46,20 +46,25 @@ object SnippetBuilder {
      * Windows around the first of [spans] (indices into [original]). With no
      * spans — FTS matched but the matcher found nothing (SEARCH-MATCH-004) —
      * returns a start-of-page window with no highlights; never signals "drop
-     * the row".
+     * the row". The window can be put around another of the spans, [around].
      */
-    fun build(original: String, spans: List<IntRange>, windowWords: Int = WINDOW_WORDS): Snippet {
+    fun build(
+        original: String,
+        spans: List<IntRange>,
+        windowWords: Int = WINDOW_WORDS,
+        around: IntRange? = spans.minByOrNull { it.first },
+    ): Snippet {
         val words = wordRanges(original)
         if (words.isEmpty()) return Snippet("", emptyList())
 
         val sorted = mergeOverlapping(spans)
         var startWord: Int
         var endWord: Int
-        if (sorted.isEmpty()) {
+        if (around == null) {
             startWord = 0
             endWord = minOf(words.lastIndex, windowWords - 1)
         } else {
-            val anchor = words.indexOfFirst { it.last >= sorted.first().first }
+            val anchor = words.indexOfFirst { it.last >= around.first }
                 .let { if (it < 0) words.lastIndex else it }
             val half = (windowWords - 1) / 2
             startWord = anchor - half
@@ -75,7 +80,7 @@ object SnippetBuilder {
             startWord = startWord.coerceAtLeast(0)
         }
 
-        val from = sorted.firstOrNull()?.let { trimLead(original, words[startWord].first, it.first) }
+        val from = around?.let { trimLead(original, words[startWord].first, it.first) }
             ?: words[startWord].first
         val to = words[endWord].last
         val prefix = if (from > 0) ELLIPSIS else ""

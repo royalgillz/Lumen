@@ -75,13 +75,7 @@ class MuPdfPageRenderer private constructor(
     /** Owns the deferred native teardown in [close]; never cancelled — the destroy must run. */
     private val closeScope = CoroutineScope(Dispatchers.IO)
 
-    data class LinkInfo(
-        val bounds: RectF,
-        val uri: String,
-        val isExternal: Boolean,
-        /** Pre-resolved 0-indexed page number for internal links; null for external or unresolvable. */
-        val destPage: Int?,
-    )
+    data class LinkInfo(val bounds: RectF, val target: LinkTarget)
 
     /** One word of page text with its bounding box in page-pt coordinates
      *  (origin at the page's top-left, same space as [pageSize]). [line] is the
@@ -316,23 +310,13 @@ class MuPdfPageRenderer private constructor(
                 val links = runCatching { page.links }.getOrNull() ?: return@withDocLock emptyList()
                 links.mapNotNull { link ->
                     val bounds = link?.bounds ?: return@mapNotNull null
-                    val uri = link.uri.orEmpty()
-                    val external = isExternalUri(uri)
                     // Resolve internal link destinations while the page is still alive —
                     // MuPDF's Link references can become unsafe after page.destroy().
-                    val destPage = if (!external) {
-                        runCatching {
-                            val loc = doc.resolveLink(link) ?: return@runCatching null
-                            val n = doc.pageNumberFromLocation(loc)
-                            if (n in 0 until pageCount) n else null
-                        }.getOrNull()
-                    } else null
-                    LinkInfo(
-                        bounds = RectF(bounds.x0, bounds.y0, bounds.x1, bounds.y1),
-                        uri = uri,
-                        isExternal = external,
-                        destPage = destPage,
-                    )
+                    val target = linkTargetOf(link.uri.orEmpty()) ?: runCatching {
+                        val dest = doc.resolveLinkDestination(link)
+                        LinkTarget.Page(doc.pageNumberFromLocation(dest), if (dest.hasY()) dest.y else null)
+                    }.getOrNull()?.takeIf { it.index in 0 until pageCount } ?: LinkTarget.Dead
+                    LinkInfo(RectF(bounds.x0, bounds.y0, bounds.x1, bounds.y1), target)
                 }
             } finally {
                 page.destroy()
@@ -433,16 +417,6 @@ class MuPdfPageRenderer private constructor(
                 runCatching { stream.close() }
                 OpenResult.Error(t)
             }
-        }
-
-        private fun isExternalUri(uri: String): Boolean {
-            if (uri.isBlank()) return false
-            val lower = uri.lowercase()
-            return lower.startsWith("http://") ||
-                lower.startsWith("https://") ||
-                lower.startsWith("mailto:") ||
-                lower.startsWith("tel:") ||
-                lower.startsWith("ftp://")
         }
     }
 }

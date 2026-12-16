@@ -1,5 +1,6 @@
 package com.lumen.app.data.fs
 
+import android.app.NotificationManager
 import android.app.job.JobInfo
 import android.app.job.JobScheduler
 import android.content.ClipData
@@ -17,9 +18,11 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import com.lumen.app.data.db.FtsQuerySanitizer
+import com.lumen.app.worker.PAUSED_NOTIFICATION_ID
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -44,6 +47,7 @@ class SafRepository @Inject constructor(
         private val KEY_LIBRARY_GRID = booleanPreferencesKey("library_grid")
         private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         private val KEY_NAV_LAYOUT = stringPreferencesKey("nav_layout")
+        private val KEY_READING_PAUSED = stringSetPreferencesKey("reading_paused")
         private val KEY_LAST_AUTO_RESCAN_AT = longPreferencesKey("last_auto_rescan_at")
         // A later change of the stored search text needs a new key, which starts the pass again.
         private val KEY_SEARCH_TEXT_V2 = longPreferencesKey("search_text_v2_upgraded_to")
@@ -395,6 +399,27 @@ class SafRepository @Inject constructor(
 
     suspend fun saveNavLayout(layout: String) {
         dataStore.edit { it[KEY_NAV_LAYOUT] = layout }
+    }
+
+    // ── Pause ─────────────────────────────────────────────────────────────────
+
+    /** Null while Lumen may read PDFs. While it is paused, the re-indexes that were under way,
+     *  each as its folder, a line break and its [com.lumen.app.worker.IndexWorker.redoTag]. */
+    // @spec LIB-IDX-026
+    val readingPaused: Flow<Set<String>?> = dataStore.data.map { it[KEY_READING_PAUSED] }.distinctUntilChanged()
+
+    suspend fun pauseReading(reindexes: Set<String>) {
+        // A second tap must not lose what the first one kept.
+        dataStore.edit { it[KEY_READING_PAUSED] = it[KEY_READING_PAUSED].orEmpty() + reindexes }
+    }
+
+    /** The re-indexes that were kept, or null if nothing was paused. */
+    suspend fun resumeReading(): Set<String>? {
+        var kept: Set<String>? = null
+        dataStore.edit { kept = it.remove(KEY_READING_PAUSED) }
+        // Here, because there may be nothing left whose reading would take it away.
+        context.getSystemService(NotificationManager::class.java).cancel(PAUSED_NOTIFICATION_ID)
+        return kept
     }
 
     // ── Auto-rescan timestamp ─────────────────────────────────────────────────

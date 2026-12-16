@@ -89,6 +89,24 @@ class ExternalDocuments @Inject constructor(
         }
     }
 
+    /** Reads the PDFs whose reading was stopped: no folder pass covers them. */
+    // @spec LIB-IDX-026, LIB-IDX-027
+    suspend fun readUnfinished() = externalOpenDao.lastingOpens()
+        .filter { open ->
+            val row = documentDao.getByUri(open.docUri)
+            !open.accessLost && (row == null || row.ephemeralExpiresAt != null &&
+                // Another file under the same address, opened while reading was paused.
+                (row.status in setOf(DocumentEntity.STATUS_PENDING, DocumentEntity.STATUS_INDEXING) ||
+                    row.status == DocumentEntity.STATUS_INDEXED && fileChanged(open.docUri)))
+        }
+        .forEach {
+            workManager.enqueueUniqueWork(
+                "index_external_${it.docUri}",
+                ExistingWorkPolicy.KEEP,
+                IndexWorker.buildExternalRequest(Uri.parse(it.docUri), it.displayName, openedAt = it.lastOpenedAt),
+            )
+        }
+
     /**
      * Lets the PDFs that no longer open leave quietly, so that nothing offers a dead entry.
      * One whose permission has ended is forgotten. One that Lumen may read but that is not
@@ -148,6 +166,11 @@ class ExternalDocuments @Inject constructor(
                     ?: context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize.coerceAtLeast(0L) }
                     ?: 0L,
             )
+        }
+    }.getOrNull() ?: runCatching {
+        // An app that hands out the file but lists nothing about it.
+        context.contentResolver.openFileDescriptor(uri, "r")?.use {
+            PdfFile(uri, fallbackName ?: "PDF", lastModified = 0L, sizeBytes = it.statSize.coerceAtLeast(0L))
         }
     }.getOrNull()
 
@@ -223,7 +246,10 @@ class ExternalDocuments @Inject constructor(
      */
     // @spec LIB-EXT-028
     suspend fun handOverUserData(treeUri: String) {
-        val attached = (documentDao.userDataUris() + safRepository.lastPages.first().keys.map { Uri.decode(it) })
+        val attached = (
+            documentDao.userDataUris() + externalOpenDao.getAllUris() +
+                safRepository.lastPages.first().keys.map { Uri.decode(it) }
+            )
             .distinct()
             .filter { Uri.parse(it).pathSegments.firstOrNull() == "document" }
         if (attached.isEmpty()) return
@@ -244,8 +270,13 @@ class ExternalDocuments @Inject constructor(
     suspend fun handOverTo(treeUri: String) {
         val kept = documentDao.ephemeralDocuments()
         if (kept.isEmpty()) return
-        val rows = documentDao.getByTreeUri(treeUri).filter { it.status == DocumentEntity.STATUS_INDEXED }
+        val inFolder = documentDao.getByTreeUri(treeUri)
         for (doc in kept) {
+            // One that can be searched never gives way to a copy that failed.
+            val rows = inFolder.filter {
+                it.status == DocumentEntity.STATUS_INDEXED || it.status == DocumentEntity.STATUS_ENCRYPTED ||
+                    it.status == DocumentEntity.STATUS_ERROR && doc.status == DocumentEntity.STATUS_ERROR
+            }
             val same = rows.firstOrNull {
                 classifyKeepAccessPick(doc.uri, it.uri) != KeepAccessPick.DIFFERENT_DOCUMENT
             } ?: rows.firstOrNull {
@@ -265,7 +296,7 @@ class ExternalDocuments @Inject constructor(
             context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize }
         }.getOrNull() ?: 0L
         if (size <= 0) return@withContext null
-        documentDao.searchableUrisOfSize(size, uri.toString())
+        documentDao.urisOfSize(size, uri.toString())
             .firstOrNull { sameContents(uri, Uri.parse(it)) == true }
     }
 

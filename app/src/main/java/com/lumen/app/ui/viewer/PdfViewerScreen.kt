@@ -37,6 +37,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -117,6 +119,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
@@ -500,12 +503,39 @@ fun PdfViewerScreen(
         label = "viewer_top_chrome_padding",
     )
 
+    // Back undoes a followed link for as long as the reader stays where it led.
+    // @spec VIEW-LINK-007
+    val followedLink = viewModel.followedLinks.lastOrNull()
+    // The page number changes once half of the page is gone, which is where many footnotes are.
+    var pagesShown by remember(uri) { mutableStateOf(IntRange.EMPTY) }
+    val atLinkTarget = followedLink != null &&
+        (displayPage.intValue == followedLink.to || followedLink.to in pagesShown)
+    fun returnFromLink() {
+        val link = viewModel.followedLinks.removeLastOrNull() ?: return
+        pdfDocView.value?.returnTo(link.from, link.place)
+    }
+    BackHandler(enabled = atLinkTarget) { returnFromLink() }
+    // An address the reader should see before it opens.
+    // @spec VIEW-LINK-004
+    var addressToOpen by rememberSaveable(uri) { mutableStateOf<String?>(null) }
+
     // System Back closes the in-document search before leaving the screen.
     BackHandler(enabled = isViewerSearchActive) {
         isViewerSearchActive = false
         viewerSearchText = ""
         committedQuery = ""
     }
+
+    // Declared last, so it comes before the search bar and the way back.
+    // @spec VIEW-SEL-006
+    var textSelected by remember { mutableStateOf(false) }
+    BackHandler(enabled = textSelected) { pdfDocView.value?.clearTextSelection() }
+
+    val focusManager = LocalFocusManager.current
+    fun say(message: String) {
+        scope.launch { snackbarHostState.showSnackbar(message) }
+    }
+    fun openAddress(address: String) = handleExternalLink(context, address) { say("No app can open this link") }
 
     // ── Open the document on first composition / when password changes ───────
     // passwordAttempt keys the effect so resubmitting an identical password
@@ -517,7 +547,7 @@ fun PdfViewerScreen(
     // @spec VIEW-LOCK-001, VIEW-EXT-010
     LaunchedEffect(uri, activePdfPassword, passwordAttempt, deliveryId) {
         if (!parsedUriIsValid) return@LaunchedEffect
-        viewModel.openDocument(uri, activePdfPassword, displayName = filename)
+        viewModel.openDocument(uri, activePdfPassword, displayName = filename, delivery = deliveryId)
     }
 
     // Another app can hand over a PDF while the details of this one are open.
@@ -588,6 +618,7 @@ fun PdfViewerScreen(
     // @spec VIEW-PILL-001, VIEW-PILL-003, VIEW-EXT-003
     LaunchedEffect(
         showControls, controlsTouchTick, isFailed, isLocked, showOverflowMenu, touchExplorationEnabled, offerVisible,
+        isViewerSearchActive,
     ) {
         if (showControls && !isViewerSearchActive && !isFailed && !isLocked &&
             !showOverflowMenu && !touchExplorationEnabled && !offerVisible
@@ -665,7 +696,10 @@ fun PdfViewerScreen(
             viewModel.runInDocumentSearch(
                 uri, effectiveQuery, activePdfPassword, pageNumber, occurrence, land = occurrence >= 0,
             )
-        } else if (reloaded) {
+        } else if (reloaded || suppressRestoredSearchJump) {
+            // The counter goes on from where the reader is.
+            // @spec VIEW-SESS-001
+            suppressRestoredSearchJump = false
             panToMatch = false
             viewModel.runInDocumentSearch(
                 uri, effectiveQuery, activePdfPassword, preferredPage = displayPage.intValue, land = false,
@@ -704,17 +738,9 @@ fun PdfViewerScreen(
 
     // Bring a match's page into view on explicit search actions only. Event-based:
     // keying on activePage state re-jumped the view on every recomposition-restart
-    // (e.g. rotation), losing the reader's position. Keyed on uri so the collector
-    // always holds the current document's suppression flag.
+    // (e.g. rotation), losing the reader's position.
     LaunchedEffect(uri) {
         viewModel.scrollToPage.collect { page ->
-            if (suppressRestoredSearchJump) {
-                // The one navigation the restored search fires after process
-                // death; highlights and counts still rebuild.
-                // @spec VIEW-SESS-001
-                suppressRestoredSearchJump = false
-                return@collect
-            }
             panToMatch = true
             pdfDocView.value?.jumpToPage(page, animate = true)
         }
@@ -930,6 +956,19 @@ fun PdfViewerScreen(
         )
     }
 
+    // @spec VIEW-LINK-004
+    addressToOpen?.let { address ->
+        AlertDialog(
+            onDismissRequest = { addressToOpen = null },
+            title = { Text("Open this address?") },
+            text = { Text(address) },
+            confirmButton = {
+                TextButton(onClick = { addressToOpen = null; openAddress(address) }) { Text("Open") }
+            },
+            dismissButton = { TextButton(onClick = { addressToOpen = null }) { Text("Cancel") } },
+        )
+    }
+
     // ── Main layout ───────────────────────────────────────────────────────────
     Box(
         modifier = Modifier
@@ -940,7 +979,10 @@ fun PdfViewerScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
-                .padding(top = topChromePadding),
+                .padding(top = topChromePadding)
+                // The window is edge to edge, so a match could hide behind the keyboard.
+                // @spec VIEW-MATCH-010
+                .imePadding(),
         ) {
             if (!parsedUriIsValid) {
                 PdfErrorScreen(
@@ -1006,15 +1048,21 @@ fun PdfViewerScreen(
                                             }
                                             controlsTouchTick++
                                         }
-                                        override fun onExternalLinkTap(uri: String) {
-                                            handleExternalLink(ctx, uri) {
-                                                scope.launch {
-                                                    snackbarHostState.showSnackbar("No app can open this link")
-                                                }
+                                        // @spec VIEW-LINK-001, VIEW-LINK-002, VIEW-LINK-003, VIEW-LINK-007
+                                        override fun onLinkTap(target: LinkTarget) = when (target) {
+                                            is LinkTarget.Address ->
+                                                if (target.ask) addressToOpen = target.uri else openAddress(target.uri)
+                                            is LinkTarget.Page -> {
+                                                viewModel.followedLinks +=
+                                                    PdfViewerViewModel.FollowedLink(displayPage.intValue, v.position(), target.index)
+                                                v.jumpToPage(target.index, y = target.y)
                                             }
+                                            LinkTarget.OtherFile -> say("This link leads to another file, which Lumen can't open from here")
+                                            LinkTarget.Dead -> say("This link can't be opened")
                                         }
-                                        override fun onInternalLinkTap(pageIndex: Int) {
-                                            v.jumpToPage(pageIndex, animate = true)
+                                        override fun onSelectionChanged(active: Boolean) { textSelected = active }
+                                        override fun onPagesShown(pages: IntRange) {
+                                            pagesShown = pages
                                         }
                                         // Zoom activity counts as interaction: show the
                                         // controls (with the pill's readout) and restart
@@ -1045,7 +1093,10 @@ fun PdfViewerScreen(
                             },
                             update = { v -> v.setCanvasColors(canvasBackground, canvasDivider) },
                             // @spec VIEW-SESS-004
-                            onRelease = { v -> viewModel.leftPosition = uri to v.position() },
+                            onRelease = { v ->
+                                viewModel.leftPosition = uri to v.position()
+                                textSelected = false
+                            },
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -1120,6 +1171,45 @@ fun PdfViewerScreen(
                         }
                     }
                 }
+                }
+            }
+
+            // @spec VIEW-LINK-007
+            AnimatedVisibility(
+                visible = followedLink != null && (atLinkTarget || showControls) &&
+                    !isViewerSearchActive && !scrollActivity && !isFailed && !isLocked,
+                modifier = Modifier.align(Alignment.BottomStart),
+                enter = fadeIn(),
+                exit = fadeOut(),
+            ) {
+                // The page stays readable while the button fades out.
+                val page = remember { mutableIntStateOf(0) }
+                followedLink?.let { page.intValue = it.from }
+                Surface(
+                    onClick = ::returnFromLink,
+                    modifier = Modifier.padding(16.dp),
+                    shape = RoundedCornerShape(percent = 50),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    shadowElevation = 4.dp,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.heightIn(min = 40.dp).padding(start = 12.dp, end = 16.dp),
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            "Back to p. ${page.intValue + 1}",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(start = 8.dp),
+                        )
+                    }
                 }
             }
 
@@ -1411,6 +1501,7 @@ fun PdfViewerScreen(
                                 placeholder = { Text("Search in document…", style = MaterialTheme.typography.bodySmall) },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
                                 colors = TextFieldDefaults.colors(
                                     focusedContainerColor = Color.Transparent,
                                     unfocusedContainerColor = Color.Transparent,
@@ -1554,16 +1645,19 @@ fun PdfViewerScreen(
     }
 }
 
-/** [rawUri] is a link the renderer classed as external, so it carries its own scheme. */
+/** [rawUri] is a [LinkTarget.Address], so it carries its own scheme. */
 // @spec VIEW-LINK-001
 internal fun handleExternalLink(
     context: android.content.Context,
     rawUri: String,
     onError: () -> Unit,
 ) {
+    val uri = Uri.parse(rawUri).normalizeScheme()
     try {
         context.startActivity(
-            Intent(Intent.ACTION_VIEW, Uri.parse(rawUri).normalizeScheme()).apply {
+            Intent(Intent.ACTION_VIEW, uri).apply {
+                // Into any other app only where it lets web pages in: a PDF deserves no more trust.
+                if (uri.scheme !in OPENS_AT_ONCE) addCategory(Intent.CATEGORY_BROWSABLE)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             },
         )

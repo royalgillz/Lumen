@@ -154,6 +154,35 @@ class SearchRepositoryTest {
         assertEquals(listOf(korean), files(search("계약서")))
     }
 
+    // @spec SEARCH-SOME-001, SEARCH-SOME-003
+    @Test
+    fun missingWords_areNamedAsTyped() = runBlocking {
+        add("a.pdf", "transcript of the walrus chapter bankruptcy")
+        repeat(4) { add("other$it.pdf", "an otter") }
+        fun missing(query: String) = runBlocking { someWords(query).map { it.someWords!!.missing } }
+        assertEquals(listOf(listOf("3.5", "4.0")), missing("3.5/4.0 transcript"))
+        assertEquals("a symbol is in no index", listOf(listOf("fasting")), missing("walrus >= fasting"))
+        assertEquals("a single digit is asked for", listOf(listOf("7")), missing("chapter 7 bankruptcy"))
+    }
+
+    // @spec SEARCH-QRY-017
+    @Test
+    fun filename_isFoundWithItsExtension() = runBlocking {
+        for (name in listOf("invoice.pdf", "Bank statement May.pdf", "report (1).pdf", "March .pdf", "contract.pdf.signed.pdf")) add(name, "a page")
+        for (query in listOf("invoice.pdf", "Bank statement May.PDF", "\"bank statement may.pdf\"", "report (1).pdf", "March .pdf", "contract.pdf.signed.pdf", "contract.pdf.signed")) {
+            assertEquals(query, 1, search(query).results.size)
+        }
+        assertEquals("the extension alone names no file", listOf("contract.pdf.signed.pdf"), files(search("pdf")))
+    }
+
+    // @spec SEARCH-QRY-017
+    @Test
+    fun aFullFileName_isNeverCutFromTheList() = runBlocking {
+        repeat(210) { add("20250000_%03d.pdf".format(it)) }
+        add("5.pdf")
+        assertEquals("5.pdf", files(search("5.PDF")).first())
+    }
+
     // @spec SEARCH-QRY-014, SEARCH-QRY-016
     @Test
     fun chineseFilename_isFoundByAPartOfIt() = runBlocking {
@@ -223,5 +252,69 @@ class SearchRepositoryTest {
 
         assertEquals(60, output.results.size)
         assertFalse(output.isTruncated)
+    }
+
+    private suspend fun someWords(query: String, filters: SearchFilters = SearchFilters()): List<SearchResult> {
+        val repository = SearchRepository(db.pageTextDao(), db.documentDao(), db.bookmarkDao(), Dispatchers.Default)
+        val exact = repository.search(query, FtsQuerySanitizer.sanitize(query)!!, filters)
+        return repository.searchSomeWords(query, filters, exact)
+    }
+
+    // @spec SEARCH-SOME-001, SEARCH-SOME-002, SEARCH-SOME-003, SEARCH-SOME-005
+    @Test
+    fun pagesWithSomeOfTheWords_bestFirst_sayWhatTheyLack() = runBlocking {
+        add("fees.pdf", "to start with, a long page of the rules and then the visa fee for students in R&D")
+        add("visa.pdf", "the visa office")
+        add("all.pdf", "the visa fee to work here")
+        add("other.pdf", *Array(12) { "the weather to come" })
+
+        val found = someWords("the Visa fee, to work")
+        assertEquals("the page with every word is a result already", listOf("fees.pdf", "visa.pdf"), found.map { it.filename })
+        assertEquals(listOf(listOf("work"), listOf("fee", "work")), found.map { it.someWords!!.missing })
+        assertEquals("Visa", found[1].someWords!!.found)
+        assertEquals(setOf("Visa", "fee"), found[0].someWords!!.found.split(" ").toSet())
+        val snippet = found[0].snippet
+        assertEquals(listOf("visa", "fee"), found[0].snippetHighlights.map { snippet.substring(it) })
+        assertTrue("cut around the rare words, not the first \"to\": $snippet", snippet.startsWith("…"))
+
+        // The search inside the opened PDF must find the page again.
+        for (row in found) {
+            val again = db.pageTextDao().searchPagesInDocument(FtsQuerySanitizer.sanitize(row.someWords!!.found)!!, row.uri)
+            assertEquals(listOf(row.pageNumber), again)
+        }
+        assertEquals("a word with a symbol in it stays one word", listOf("fees.pdf"), someWords("r&d walrus").map { it.filename })
+    }
+
+    // @spec SEARCH-SOME-003, SEARCH-SOME-005
+    @Test
+    fun singleLettersAndDigits_areNamedAsMissing_butFindNoPage() = runBlocking {
+        add("vitamins.pdf", "vitamin and dosage")
+        add("seven.pdf", "only the 7 here")
+        add("other.pdf", *Array(12) { "the weather to come" })
+
+        val letter = someWords("vitamin K dosage").single()
+        assertEquals("vitamins.pdf" to listOf("K"), letter.filename to letter.someWords!!.missing)
+        val digit = someWords("vitamin 7").single()
+        assertEquals("vitamins.pdf" to listOf("7"), digit.filename to digit.someWords!!.missing)
+
+        // A digit still tells which of many pages is the best.
+        add("contents.pdf", *Array(12) { "chapter" })
+        add("book.pdf", "a long page of the book that begins with chapter 7 and goes on for a while")
+        add("more.pdf", *Array(20) { "the weather to come" })
+        val best = someWords("chapter 7 eigenvalues").first()
+        assertEquals("book.pdf" to listOf("eigenvalues"), best.filename to best.someWords!!.missing)
+    }
+
+    // @spec SEARCH-SOME-001
+    @Test
+    fun noPagesWithSomeOfTheWords_whereTheyWouldNotHelp() = runBlocking {
+        add("visa.pdf", "the visa office")
+        add("other.pdf", *Array(12) { "the weather to come" })
+        for (query in listOf("lawyer", "\"visa lawyer\"", "the lawyer", "l visa")) {
+            assertEquals(query, emptyList<SearchResult>(), someWords(query))
+        }
+        assertEquals(emptyList<SearchResult>(), someWords("visa lawyer", SearchFilters(sortOrder = SortOrder.FILENAME)))
+        assertEquals(emptyList<SearchResult>(), someWords("visa lawyer", SearchFilters(folderIds = setOf("gone"))))
+        assertEquals(1, someWords("visa lawyer").size)
     }
 }

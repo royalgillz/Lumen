@@ -72,7 +72,7 @@ class SaveToLumenPdfsUseCaseTest {
         db = Room.inMemoryDatabaseBuilder(context, LumenDatabase::class.java).allowMainThreadQueries().build()
         library = LibraryRepository(saf, db.documentDao())
         external = ExternalDocuments(context, db.documentDao(), db.externalOpenDao(), saf, work.workManager)
-        save = SaveToLumenPdfsUseCase(context, saf, library, external, db.renameDao(), IndexLibraryUseCase(library, work.workManager))
+        save = SaveToLumenPdfsUseCase(context, saf, library, external, db.renameDao(), IndexLibraryUseCase(library, work.workManager, external))
         attachment("january")
     }
 

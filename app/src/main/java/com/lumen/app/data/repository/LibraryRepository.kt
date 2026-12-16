@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
@@ -27,6 +28,12 @@ class LibraryRepository @Inject constructor(
     val documents: Flow<List<DocumentEntity>> = documentDao.observeAll()
     val folders: Flow<Set<Uri>> = safRepository.folderUris
     val hasCompletedOnboarding: Flow<Boolean> = safRepository.hasCompletedOnboarding
+
+    // @spec LIB-IDX-026
+    val readingPaused: Flow<Boolean> = safRepository.readingPaused.map { it != null }
+    suspend fun pauseReading(reindexes: Set<String>) = safRepository.pauseReading(reindexes)
+    suspend fun resumeReading(): Set<String>? = safRepository.resumeReading()
+    suspend fun setLastAutoRescanAt(ts: Long) = safRepository.setLastAutoRescanAt(ts)
 
     private val accessChecks = MutableStateFlow(0)
 

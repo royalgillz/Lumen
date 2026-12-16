@@ -51,6 +51,15 @@ interface DocumentDao {
     @Query("SELECT * FROM documents WHERE uri = :uri LIMIT 1")
     fun observeByUri(uri: String): Flow<DocumentEntity?>
 
+    /** Only a row that is still being read: another pass may have finished it meanwhile. */
+    // @spec LIB-IDX-026
+    @Query("UPDATE documents SET status = 'pending' WHERE uri = :uri AND status = 'indexing'")
+    suspend fun stopReading(uri: String)
+
+    // @spec LIB-IDX-026
+    @Query("UPDATE documents SET status = 'pending' WHERE treeUri = :treeUri AND status = 'indexing'")
+    suspend fun stopReadingFolder(treeUri: String)
+
     @Query("UPDATE documents SET status = :status WHERE id = :id")
     suspend fun updateStatus(id: Long, status: String)
 
@@ -367,11 +376,8 @@ interface DocumentDao {
     suspend fun ephemeralDocuments(): List<DocumentEntity>
 
     // @spec VIEW-EXT-011
-    @Query(
-        "SELECT uri FROM documents WHERE sizeBytes = :size AND uri != :exceptUri " +
-            "AND (status != 'error' OR ephemeralExpiresAt IS NOT NULL)"
-    )
-    suspend fun searchableUrisOfSize(size: Long, exceptUri: String): List<String>
+    @Query("SELECT uri FROM documents WHERE sizeBytes = :size AND uri != :exceptUri")
+    suspend fun urisOfSize(size: Long, exceptUri: String): List<String>
 }
 
 data class FilenameSearchRow(

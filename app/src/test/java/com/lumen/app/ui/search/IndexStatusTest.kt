@@ -34,6 +34,10 @@ class IndexStatusTest {
             listOf("0 of 2 PDFs ready", "2 files need attention"),
             indexStatusLines(listOf(STATUS_ERROR, STATUS_ENCRYPTED), isIndexing = true),
         )
+        assertEquals(
+            listOf("1 of 2 PDFs ready", "1 still to be read", "Reading is paused"),
+            indexStatusLines(listOf(ready, STATUS_PENDING), isIndexing = false, isPaused = true),
+        )
     }
 
     // @spec LIB-GRID-002

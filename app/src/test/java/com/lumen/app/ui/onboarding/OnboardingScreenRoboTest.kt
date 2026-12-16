@@ -25,6 +25,8 @@ import com.lumen.app.data.db.LumenDatabase
 import com.lumen.app.data.fs.SafRepository
 import com.lumen.app.data.repository.LibraryRepository
 import com.lumen.app.domain.usecase.AddFolderUseCase
+import com.lumen.app.domain.usecase.ExternalDocuments
+import com.lumen.app.domain.usecase.IndexLibraryUseCase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
@@ -88,8 +90,10 @@ class OnboardingScreenRoboTest {
                 File(context.cacheDir, "onboarding-${System.nanoTime()}.preferences_pb")
             },
         )
+        val library = LibraryRepository(saf, db.documentDao())
+        val external = ExternalDocuments(context, db.documentDao(), db.externalOpenDao(), saf, work.workManager)
         val viewModel = OnboardingViewModel(
-            AddFolderUseCase(LibraryRepository(saf, db.documentDao()), work.workManager),
+            AddFolderUseCase(library, work.workManager, IndexLibraryUseCase(library, work.workManager, external)),
             work.workManager, saf, appScope,
         )
         rule.setContent {

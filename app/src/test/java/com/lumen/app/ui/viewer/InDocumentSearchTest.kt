@@ -66,7 +66,7 @@ class InDocumentSearchTest {
         val indexExternal = IndexExternalDocumentUseCase(work, db.documentDao())
         val external = ExternalDocuments(app, db.documentDao(), db.externalOpenDao(), saf, work)
         val library = LibraryRepository(saf, db.documentDao())
-        val indexLibrary = IndexLibraryUseCase(library, work)
+        val indexLibrary = IndexLibraryUseCase(library, work, external)
         viewModel = PdfViewerViewModel(
             app,
             PdfHighlighter(app),
@@ -82,6 +82,7 @@ class InDocumentSearchTest {
             ),
             external,
             SaveToLumenPdfsUseCase(app, saf, library, external, db.renameDao(), indexLibrary),
+            indexLibrary,
             appScope,
         )
         runBlocking {

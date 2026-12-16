@@ -104,6 +104,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -166,6 +168,7 @@ fun SearchScreen(
     val query by viewModel.query.collectAsState(Dispatchers.Main.immediate)
     val customTitles by viewModel.customTitles.collectAsState()
     val results by viewModel.results.collectAsState()
+    val someWords by viewModel.someWords.collectAsState()
     val shownSearch by viewModel.shownSearch.collectAsState()
     // What the rows answer. While the next search runs, the field is ahead of them.
     // @spec SEARCH-UI-025
@@ -179,6 +182,7 @@ fun SearchScreen(
     val searchFailed by viewModel.searchFailed.collectAsState()
     val indexedCount by viewModel.indexedCount.collectAsState()
     val isIndexing by viewModel.isIndexing.collectAsState()
+    val isPaused by libraryViewModel.readingPaused.collectAsState()
     val searchHistory by viewModel.searchHistory.collectAsState()
     val recentDocuments by viewModel.recentDocuments.collectAsState()
     val expiredKeepFile by viewModel.expiredKeepFile.collectAsState()
@@ -319,6 +323,7 @@ fun SearchScreen(
             indexedCount = indexedCount,
             activeFilterCount = activeFilterCount,
             isIndexing = isIndexing,
+            isPaused = isPaused,
             focusRequester = searchFieldFocusRequester,
             onQueryChange = { viewModel.query.value = it },
             onClearQuery = { viewModel.query.value = "" },
@@ -364,6 +369,19 @@ fun SearchScreen(
                 )
                 Text("Indexing…", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
             }
+        } else if (isPaused) {
+            // A forgotten pause would silently keep new PDFs out of the search.
+            // @spec SEARCH-STAT-004
+            Text(
+                "Reading is paused",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.primaryContainer)
+                    .clickable(role = Role.Button) { showStatus = true }
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+            )
         }
 
         Box(modifier = Modifier.fillMaxSize()) {
@@ -410,8 +428,8 @@ fun SearchScreen(
                 searchFailed -> SearchErrorState()
                 // Keep stale results visible while a refinement is in flight; the
                 // skeleton is only for searches with nothing to show yet.
-                isSearching && results.isEmpty() -> SkeletonResultList()
-                results.isEmpty() -> NoResultsState(
+                isSearching && results.isEmpty() && someWords.isEmpty() -> SkeletonResultList()
+                results.isEmpty() && someWords.isEmpty() -> NoResultsState(
                     query = query,
                     hasActiveFilters = activeFilterCount > 0,
                     isIndexing = isIndexing,
@@ -423,7 +441,9 @@ fun SearchScreen(
                     query = shownQuery,
                     listState = listState,
                     results = results,
+                    someWords = someWords,
                     isTruncated = isTruncated,
+                    isIndexing = isIndexing,
                     // @spec LIB-REN-007
                     onResultDetails = { result ->
                         libraryViewModel.showDocumentDetailByUri(result.uri)
@@ -436,7 +456,9 @@ fun SearchScreen(
                         // A note row still opens at the bookmark's page.
                         // @spec SEARCH-NOTE-004
                         val inText = !result.isFilenameMatch && !result.isNoteMatch
-                        val keyword = if (inText) shownQuery else ""
+                        // The words a page lacks would leave the search inside it empty.
+                        // @spec SEARCH-SOME-005
+                        val keyword = if (inText) result.someWords?.found ?: shownQuery else ""
                         val occurrence = if (inText) result.occurrenceOnPage else 0
                         onResultClick(result.uri, result.pageNumber, result.filename, keyword, occurrence)
                     },
@@ -452,6 +474,7 @@ private fun SearchHeader(
     indexedCount: Int?,
     activeFilterCount: Int,
     isIndexing: Boolean,
+    isPaused: Boolean,
     focusRequester: FocusRequester,
     onQueryChange: (String) -> Unit,
     onClearQuery: () -> Unit,
@@ -475,7 +498,7 @@ private fun SearchHeader(
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onBackground,
             )
-            StatusLogo(isIndexing = isIndexing, onClick = onLogoClick)
+            StatusLogo(isIndexing = isIndexing, isPaused = isPaused, onClick = onLogoClick)
         }
 
         Row(
@@ -736,16 +759,29 @@ private fun buildResultEntries(
 }
 
 @Composable
-private fun ResultList(
+internal fun ResultList(
     query: String,
     listState: LazyListState,
     results: List<SearchResult>,
+    someWords: List<SearchResult>,
     isTruncated: Boolean,
+    isIndexing: Boolean,
     onResultClick: (SearchResult) -> Unit,
     onResultDetails: (SearchResult) -> Unit = {},
 ) {
     // @spec SEARCH-UI-021
-    val label = if (isTruncated) "First ${results.size} results" else quantity(results.size, "result")
+    // @spec SEARCH-SOME-003
+    val label = when {
+        isTruncated -> "First ${results.size} results"
+        results.isNotEmpty() -> quantity(results.size, "result")
+        isIndexing -> "No page has all these words yet. Lumen is still reading your PDFs."
+        else -> "No page has all these words"
+    }
+    val nearMisses = remember(results, someWords) {
+        // A result that arrives meanwhile leaves the pages with some of the words.
+        val listed = results.mapTo(HashSet()) { it.lineId }
+        someWords.filter { it.lineId !in listed }
+    }
     // List<Long> rather than Set: autoSaver can round-trip it through the Bundle.
     var expandedDocIds by rememberSaveable { mutableStateOf(listOf<Long>()) }
     val entries = remember(results, expandedDocIds) {
@@ -801,6 +837,28 @@ private fun ResultList(
                         },
                     )
                 }
+            }
+        }
+        // @spec SEARCH-SOME-003
+        if (nearMisses.isNotEmpty()) {
+            item(key = "some-words") {
+                Text(
+                    text = "Pages with some of your words",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    modifier = Modifier
+                        .padding(start = 16.dp, end = 16.dp, top = if (results.isEmpty()) 0.dp else 20.dp, bottom = 4.dp)
+                        .semantics { heading() },
+                )
+            }
+            // Their own keys: the same PDF can have a card above.
+            items(nearMisses, key = { "some-${it.lineId}" }) { result ->
+                ResultRow(
+                    query = query,
+                    result = result,
+                    onClick = { onResultClick(result) },
+                    onDetails = { onResultDetails(result) },
+                )
             }
         }
         if (isTruncated) {
@@ -1194,6 +1252,18 @@ fun ResultRow(
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis,
                     )
+
+                    // @spec SEARCH-SOME-003
+                    result.someWords?.missing?.takeIf { it.isNotEmpty() }?.let { missing ->
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = "Missing: ${missing.joinToString(", ")}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
 
                     if (result.folderName.isNotEmpty()) {
                         Spacer(Modifier.height(3.dp))

@@ -55,12 +55,14 @@ class PdfDocumentView @JvmOverloads constructor(
     interface Listener {
         fun onPageChanged(currentPage: Int, totalPages: Int)
         fun onSingleTap()
-        fun onExternalLinkTap(uri: String)
-        fun onInternalLinkTap(pageIndex: Int)
+        fun onLinkTap(target: LinkTarget)
+        /** Every page of which something is on screen, reported while drawing. */
+        fun onPagesShown(pages: IntRange) = Unit
         fun onZoomChanged(zoom: Float)
         /** True while the fast-scroll thumb is being dragged or a fling is
          *  running — the chrome layer yields to the thumb during scroll. */
         fun onScrollActivityChanged(active: Boolean) {}
+        fun onSelectionChanged(active: Boolean) {}
     }
 
     private var listener: Listener? = null
@@ -92,11 +94,17 @@ class PdfDocumentView @JvmOverloads constructor(
      *  with short pages, position alone would name a neighbour. */
     private var jumpTarget = -1
 
-    /** [jumpTarget] was reached at a match, not at the top of the page. */
+    /** [jumpTarget] was reached at a match or a link's target, not at the top of the page. */
     private var jumpedToMatch = false
 
-    /** Zoom, and the document point at the centre of the screen. Both hold for any size of view. */
-    class Position(val horizontal: Boolean, val zoom: Float, val x: Float, val y: Float)
+    /** How far below the top of [jumpTarget] a link led. */
+    private var jumpY: Float? = null
+
+    /** Zoom, and the document point at the centre of the screen. Both hold for any size of view.
+     *  A link's target is not in the centre but at the top edge, so that is kept as [jumpY]. */
+    class Position(
+        val horizontal: Boolean, val zoom: Float, val x: Float, val y: Float, val jumpY: Float? = null,
+    )
 
     /** Where to go instead of the initial page, until the view is positioned. */
     private var pendingPosition: Position? = null
@@ -108,7 +116,10 @@ class PdfDocumentView @JvmOverloads constructor(
         if (jumpTarget >= 0 && !jumpedToMatch && abs(currentZoom() - 1f) < 0.01f) return null
         val center = viewportCenterDoc()
         val atEnd = !scrollHorizontal && jumpTarget < 0 && isAtEnd()
-        return Position(scrollHorizontal, currentZoom(), center[0], if (atEnd) docContentHeight else center[1])
+        return Position(
+            scrollHorizontal, currentZoom(), center[0], if (atEnd) docContentHeight else center[1],
+            jumpY.takeIf { jumpTarget >= 0 },
+        )
     }
 
     /** What a scroll offset millions of pixels long was too coarse to take of the last drag step. */
@@ -162,6 +173,11 @@ class PdfDocumentView @JvmOverloads constructor(
     /** Word-range math lives in the JVM-testable model; the view owns only the
      *  gesture and draw wiring around it. */
     private var selection: TextSelectionModel? = null
+        set(value) {
+            val changed = (value == null) != (field == null)
+            field = value
+            if (changed) listener?.onSelectionChanged(value != null)
+        }
     /** Which handle the finger holds mid-drag (null = no drag). The model can
      *  swap the role mid-drag when a handle crosses its counterpart. */
     private var draggingSelectionStart: Boolean? = null
@@ -256,6 +272,12 @@ class PdfDocumentView @JvmOverloads constructor(
     private val gestureDetector: GestureDetector
     private val scroller = OverScroller(context, DecelerateInterpolator())
     private var flingJob: Runnable? = null
+
+    /** This touch stopped a fling; it is no tap on what happened to be under the finger. */
+    private var stoppedFling = false
+
+    /** What the listener was told last. */
+    private var pagesShown = IntRange.EMPTY
     private var animator: ValueAnimator? = null
     /** Page under the viewport centre when the finger went down. */
     private var dragStartPage = 0
@@ -334,6 +356,7 @@ class PdfDocumentView @JvmOverloads constructor(
 
         this.renderer = renderer
         linkCache.clear()
+        pagesShown = IntRange.EMPTY
         linkFetchesInFlight.clear()
         pendingInitialPage = initialPage
         pendingPosition = position
@@ -455,11 +478,13 @@ class PdfDocumentView @JvmOverloads constructor(
         clampMatrix()
         jumpTarget = highlightActivePage
         jumpedToMatch = true
+        jumpY = null
         maybeEmitPageChange()
     }
 
-    // @spec VIEW-PAGE-001, VIEW-PAGE-003
-    fun jumpToPage(index: Int, animate: Boolean = true) {
+    /** Shows page [index] from its top, or from [y] points below it. */
+    // @spec VIEW-PAGE-001, VIEW-PAGE-003, VIEW-LINK-006
+    fun jumpToPage(index: Int, animate: Boolean = true, y: Float? = null) {
         if (index !in 0 until pageCount) return
         // Page navigation clears the selection; the same-page settle of the
         // horizontal snap is not navigation and keeps it.
@@ -472,9 +497,11 @@ class PdfDocumentView @JvmOverloads constructor(
         }
         stopMotion()
         jumpTarget = index
-        jumpedToMatch = false
+        jumpedToMatch = y != null
+        jumpY = y
         maybeEmitPageChange()
         val offset = pageOffsets[index]
+        val below = (y ?: 0f).coerceIn(0f, pageSizes[index].height)
         val zoom = currentZoom()
         val targetTx: Float
         val targetTy: Float
@@ -482,7 +509,8 @@ class PdfDocumentView @JvmOverloads constructor(
             val pageWidth = pageSizes[index].width
             val scaledPageW = pageWidth * fitScale * zoom
             targetTx = -(offset * fitScale * zoom) + max(0f, (width - scaledPageW) / 2f)
-            targetTy = clampedTy(zoom, currentTy())
+            val top = docRectForPage(index, pageSizes[index]).top + below
+            targetTy = clampedTy(zoom, if (y == null) currentTy() else -top * fitScale * zoom)
         } else {
             // Keep the reader's sideways position, moved only as far as it takes for
             // the page to fill the screen, or to be wholly on it when narrower.
@@ -490,7 +518,7 @@ class PdfDocumentView @JvmOverloads constructor(
             val leftAligned = -docRect.left * fitScale * zoom
             val rightAligned = width - docRect.right * fitScale * zoom
             targetTx = currentTx().coerceIn(min(leftAligned, rightAligned), max(leftAligned, rightAligned))
-            targetTy = -(offset * fitScale * zoom)
+            targetTy = -((offset + below) * fitScale * zoom)
         }
         if (animate) {
             animateMatrixTo(zoom, targetTx, targetTy)
@@ -499,6 +527,34 @@ class PdfDocumentView @JvmOverloads constructor(
             clampMatrix()
             invalidate()
         }
+    }
+
+    /** Back to a [place] this view was at, on page [index]. */
+    // @spec VIEW-LINK-007
+    fun returnTo(index: Int, place: Position?) {
+        val spot = place?.takeIf { it.horizontal == scrollHorizontal }
+        if (pageOffsets.isEmpty() || width == 0 || height == 0) {
+            pendingInitialPage = index
+            pendingPosition = spot
+            return
+        }
+        if (index !in 0 until pageCount) return
+        stopMotion()
+        dismissSelection()
+        if (spot == null) {
+            // The page as it opens, not at the zoom used meanwhile.
+            setMatrix(1f, 0f, 0f)
+            jumpToPage(index, animate = false)
+        } else {
+            jumpTarget = index
+            jumpedToMatch = true
+            jumpY = null
+            restoreView(spot.zoom, spot.x, spot.y)
+            spot.jumpY?.let { jumpToPage(index, animate = false, y = it) }
+            invalidate()
+            maybeEmitPageChange()
+        }
+        maybeEmitZoomChange()
     }
 
     fun zoomBy(factor: Float, focusX: Float = width / 2f, focusY: Float = height / 2f) {
@@ -581,7 +637,15 @@ class PdfDocumentView @JvmOverloads constructor(
             // A reader at the end stays there, or the toolbar would undo the last page.
             val atEnd = !scrollHorizontal && jumpTarget < 0 && isAtEnd(oldh)
             relayoutPages()
-            restoreView(zoom, center[0], if (atEnd) docContentHeight else center[1])
+            // The first and last page lie at the edge of the view, not around its centre.
+            // @spec VIEW-PAGE-008
+            val x = if (scrollHorizontal && jumpTarget >= 0 && zoom <= SNAP_ZOOM_MAX) {
+                pageOffsets[jumpTarget] + pageSizes[jumpTarget].width / 2f
+            } else center[0]
+            restoreView(zoom, x, if (atEnd) docContentHeight else center[1])
+            // A link's target is at the top edge, which the bar and the keyboard move.
+            // @spec VIEW-LINK-006
+            if (!scrollHorizontal && jumpTarget >= 0) jumpY?.let { jumpToPage(jumpTarget, animate = false, y = it) }
             invalidate()
             maybeEmitPageChange()
         }
@@ -651,6 +715,7 @@ class PdfDocumentView @JvmOverloads constructor(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             val interrupted = animator?.isRunning == true
+            stoppedFling = flingJob != null || interrupted
             stopMotion()
             if (interrupted) {
                 jumpTarget = -1
@@ -668,9 +733,10 @@ class PdfDocumentView @JvmOverloads constructor(
         if (handleThumbTouch(event)) return true
 
         var handled = scaleDetector.onTouchEvent(event)
-        if (!scaleDetector.isInProgress) {
-            handled = gestureDetector.onTouchEvent(event) || handled
-        }
+        // Also during a pinch, which can end while both fingers are still moving: the first
+        // scroll after it would otherwise make up for the whole pinch in one jump.
+        // @spec VIEW-ZOOM-002
+        handled = gestureDetector.onTouchEvent(event) || handled
         if (event.action == MotionEvent.ACTION_DOWN) {
             // A short document's pages may never leave the window, so a touch also
             // earns failed renders another try.
@@ -748,6 +814,10 @@ class PdfDocumentView @JvmOverloads constructor(
 
         val zoom = currentZoom()
         val visible = visiblePageRange()
+        if (visible != pagesShown) {
+            pagesShown = visible
+            listener?.onPagesShown(visible)
+        }
         // Preload a small neighbourhood for smooth scroll.
         val firstPrefetch = max(0, visible.first - 1)
         val lastPrefetch = min(pageCount - 1, visible.last + 1)
@@ -865,12 +935,13 @@ class PdfDocumentView @JvmOverloads constructor(
             jumpToPage(pendingInitialPage.coerceIn(0, pageCount - 1), animate = false)
         } else {
             restoreView(position.zoom, position.x, position.y)
+            position.jumpY?.let { jumpToPage(pendingInitialPage.coerceIn(0, pageCount - 1), animate = false, y = it) }
             maybeEmitPageChange()
         }
         maybeEmitZoomChange()
         hasPositioned = true
         // After rotation or a restore the reader may have left the match's page.
-        panToNewActiveHighlight(allowPan = highlightActivePage == jumpTarget)
+        panToNewActiveHighlight(allowPan = position == null && highlightActivePage == jumpTarget)
     }
 
     private fun relayoutPages() {
@@ -1188,6 +1259,7 @@ class PdfDocumentView @JvmOverloads constructor(
             distanceX: Float,
             distanceY: Float,
         ): Boolean {
+            if (scaleDetector.isInProgress) return true
             jumpTarget = -1
             val dx = dragRestX - distanceX
             val dy = dragRestY - distanceY
@@ -1239,6 +1311,8 @@ class PdfDocumentView @JvmOverloads constructor(
         }
 
         override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+            // @spec VIEW-LINK-005
+            if (stoppedFling) return true
             // An active selection is dismissed by the first tap, nothing else.
             // @spec VIEW-SEL-006
             if (selection != null) {
@@ -1267,10 +1341,7 @@ class PdfDocumentView @JvmOverloads constructor(
             val cached = linkCache[hitPage]
             if (cached != null) {
                 // Prefetched — decide synchronously so the tap response is instant.
-                dispatchLinkHit(cached.firstOrNull { link ->
-                    val b = link.bounds
-                    pageX >= b.left && pageX <= b.right && pageY >= b.top && pageY <= b.bottom
-                })
+                dispatchTap(hitPage, cached, pageX, pageY)
             } else {
                 tryHandleLinkTap(hitPage, pageX, pageY)
             }
@@ -1292,10 +1363,7 @@ class PdfDocumentView @JvmOverloads constructor(
         val px = tmpPagePt[0] - pageRect.left
         val py = tmpPagePt[1] - pageRect.top
         scope.launch {
-            val words = wordCache[hitPage]
-                ?: (wordProvider?.invoke(hitPage) ?: r.wordsForPage(hitPage)).also {
-                    if (this@PdfDocumentView.renderer === r) wordCache[hitPage] = it
-                }
+            val words = wordsOf(hitPage, r)
             // Identity guard (like prefetchLinks): a word load that outraced a
             // document swap must not select against the new document's pages.
             if (this@PdfDocumentView.renderer !== r) return@launch
@@ -1315,6 +1383,13 @@ class PdfDocumentView @JvmOverloads constructor(
             startSelectionActionMode()
         }
     }
+
+    private suspend fun wordsOf(page: Int, r: MuPdfPageRenderer): List<MuPdfPageRenderer.WordBox> =
+        wordCache[page] ?: (wordProvider?.invoke(page) ?: r.wordsForPage(page)).also {
+            // A scanned page has no words until it has been read.
+            // @spec VIEW-SEL-009
+            if (it.isNotEmpty() && renderer === r) wordCache[page] = it
+        }
 
     /**
      * A touch starting on a selection handle drives the drag and never reaches
@@ -1591,12 +1666,25 @@ class PdfDocumentView @JvmOverloads constructor(
     // @spec VIEW-SEL-006
     fun clearTextSelection() = dismissSelection()
 
-    private fun dispatchLinkHit(hit: MuPdfPageRenderer.LinkInfo?) {
-        when {
-            hit == null -> listener?.onSingleTap()
-            hit.isExternal -> listener?.onExternalLinkTap(hit.uri)
-            hit.destPage != null -> listener?.onInternalLinkTap(hit.destPage)
-            else -> listener?.onSingleTap()
+    /** Follows the link at ([x], [y]) of [page]; without one, the address printed there. */
+    // @spec VIEW-LINK-004, VIEW-LINK-005
+    private fun dispatchTap(page: Int, links: List<MuPdfPageRenderer.LinkInfo>, x: Float, y: Float) {
+        val reach = LINK_REACH_DP * resources.displayMetrics.density / (fitScale * currentZoom())
+        links.linkAt(x, y, reach)?.let {
+            listener?.onLinkTap(it.target)
+            return
+        }
+        fun addressIn(words: List<MuPdfPageRenderer.WordBox>) = words
+            .mapNotNull { word -> printedAddress(word.text)?.let { MuPdfPageRenderer.LinkInfo(word.rect, it) } }
+            .linkAt(x, y, reach)?.target
+        val known = wordCache[page]
+        val address = known?.let(::addressIn)
+        if (address != null) listener?.onLinkTap(address) else listener?.onSingleTap()
+        // The controls do not wait for the text of the page.
+        val r = renderer
+        if (known == null && r != null) scope.launch {
+            val found = addressIn(wordsOf(page, r))
+            if (found != null && renderer === r) listener?.onLinkTap(found)
         }
     }
 
@@ -1629,10 +1717,7 @@ class PdfDocumentView @JvmOverloads constructor(
             if (this@PdfDocumentView.renderer === r) {
                 linkCache[pageIndex] = links
             }
-            dispatchLinkHit(links.firstOrNull { link ->
-                val b = link.bounds
-                pageX >= b.left && pageX <= b.right && pageY >= b.top && pageY <= b.bottom
-            })
+            dispatchTap(pageIndex, links, pageX, pageY)
         }
     }
 
@@ -1866,6 +1951,8 @@ class PdfDocumentView @JvmOverloads constructor(
 
         // Fast-scroll thumb
         private const val THUMB_W_DP = 6f
+        /** How far beside a link a finger still means it. */
+        private const val LINK_REACH_DP = 12f
         private const val THUMB_MARGIN_DP = 3f
         private const val THUMB_MIN_H_DP = 40f
         private const val SCROLLBAR_IDLE_MS = 1500L

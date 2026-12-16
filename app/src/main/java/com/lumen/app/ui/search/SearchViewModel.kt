@@ -57,10 +57,10 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transform
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
@@ -101,6 +101,11 @@ class SearchViewModel @Inject constructor(
 
     private val _results = MutableStateFlow<List<SearchResult>>(emptyList())
     val results: StateFlow<List<SearchResult>> = _results
+
+    // Pages with only some of the words, listed below the results.
+    // @spec SEARCH-SOME-004
+    private val _someWords = MutableStateFlow<List<SearchResult>>(emptyList())
+    val someWords: StateFlow<List<SearchResult>> = _someWords
 
     private val _isSearching = MutableStateFlow(false)
     val isSearching: StateFlow<Boolean> = _isSearching
@@ -332,7 +337,20 @@ class SearchViewModel @Inject constructor(
                 _searchFailed.value = false
             }
             .debounce(200)
-            .mapLatest { search -> search to runSearch(search) }
+            .transformLatest { search ->
+                val outcome = runSearch(search)
+                // Pages with all the words never wait for the others; without any, both
+                // come together, so the screen does not say "no results" in between.
+                // @spec SEARCH-SOME-004
+                val found = outcome is SearchOutcome.Success && outcome.output.results.isNotEmpty()
+                if (found) {
+                    // Those of the previous search do not belong below these results.
+                    if (search != _shownSearch.value) _someWords.value = emptyList()
+                    emit(search to outcome)
+                }
+                _someWords.value = runSomeWords(search, outcome)
+                if (!found) emit(search to outcome)
+            }
             .onEach { (search, outcome) ->
                 _shownSearch.value = search
                 show(outcome)
@@ -415,7 +433,24 @@ class SearchViewModel @Inject constructor(
         _isSearching.first { !it }
         val search = _shownSearch.value ?: return
         val outcome = runSearch(search)
-        if (outcome is SearchOutcome.Success && search === _shownSearch.value && !_isSearching.value) show(outcome)
+        val someWords = runSomeWords(search, outcome)
+        if (outcome is SearchOutcome.Success && search === _shownSearch.value && !_isSearching.value) {
+            show(outcome)
+            _someWords.value = someWords
+        }
+    }
+
+    private suspend fun runSomeWords(
+        search: Triple<String, SearchFilters, ScorerVariant>,
+        outcome: SearchOutcome,
+    ): List<SearchResult> {
+        if (outcome !is SearchOutcome.Success) return emptyList()
+        return try {
+            searchUseCase.someWords(search.first, search.second, outcome.output)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            emptyList()
+        }
     }
 
     fun onResultSelected(q: String) {

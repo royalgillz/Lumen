@@ -1,5 +1,7 @@
 package com.lumen.app.worker
 
+import android.app.Notification
+import android.app.NotificationManager
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
@@ -17,19 +19,23 @@ import androidx.work.ForegroundUpdater
 import androidx.work.ListenableWorker
 import androidx.work.OneTimeWorkRequest
 import androidx.work.ProgressUpdater
+import androidx.work.WorkInfo
 import androidx.work.WorkerFactory
 import androidx.work.WorkerParameters
 import androidx.work.impl.utils.taskexecutor.WorkManagerTaskExecutor
 import com.google.common.util.concurrent.ListenableFuture
+import com.lumen.app.R
 import com.lumen.app.WorkManagerRule
 import com.lumen.app.data.db.LumenDatabase
 import com.lumen.app.data.db.entity.DocumentEntity
+import com.lumen.app.data.db.entity.ExternalOpenEntity
 import com.lumen.app.data.fs.PdfScanner
 import com.lumen.app.data.fs.SafRepository
 import com.lumen.app.data.ocr.OcrPage
 import com.lumen.app.data.pdf.PdfTextExtractor
 import com.lumen.app.data.repository.InMemoryPreferences
 import com.lumen.app.data.repository.LibraryRepository
+import com.lumen.app.domain.usecase.AddFolderUseCase
 import com.lumen.app.domain.usecase.ExternalDocuments
 import com.lumen.app.domain.usecase.IndexLibraryUseCase
 import kotlinx.coroutines.CancellationException
@@ -37,16 +43,19 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
 import java.io.FileNotFoundException
@@ -62,6 +71,7 @@ class IndexWorkerTest {
 
     private val context = ApplicationProvider.getApplicationContext<Context>()
     private lateinit var db: LumenDatabase
+    private lateinit var saf: SafRepository
     private lateinit var library: LibraryRepository
     private lateinit var external: ExternalDocuments
 
@@ -85,7 +95,7 @@ class IndexWorkerTest {
     fun open() {
         Robolectric.setupContentProvider(FakeFolder::class.java, AUTHORITY)
         db = Room.inMemoryDatabaseBuilder(context, LumenDatabase::class.java).allowMainThreadQueries().build()
-        val saf = SafRepository(context, InMemoryPreferences())
+        saf = SafRepository(context, InMemoryPreferences())
         library = LibraryRepository(saf, db.documentDao())
         external = ExternalDocuments(context, db.documentDao(), db.externalOpenDao(), saf, work.workManager)
         runBlocking { library.addFolder(folder) }
@@ -132,7 +142,7 @@ class IndexWorkerTest {
     // @spec SEARCH-STAT-003
     @Test
     fun indexNow_replacesAPassThatWaits() {
-        val index = IndexLibraryUseCase(library, work.workManager)
+        val index = IndexLibraryUseCase(library, work.workManager, external)
         fun pass() = work.workManager.getWorkInfosForUniqueWork("index_$folder").get().single().id
         runBlocking { index() }
         val waiting = pass()
@@ -150,7 +160,7 @@ class IndexWorkerTest {
         val redo = IndexWorker.buildRequest(folder, force = true, onlyDocUri = b)
         work.workManager.enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, redo).result.get()
 
-        runBlocking { IndexLibraryUseCase(library, work.workManager)(ExistingWorkPolicy.REPLACE) }
+        runBlocking { IndexLibraryUseCase(library, work.workManager, external)(ExistingWorkPolicy.REPLACE) }
 
         val now = work.workManager.getWorkInfosForUniqueWork(name).get().single()
         assertNotEquals(redo.id, now.id)
@@ -158,6 +168,146 @@ class IndexWorkerTest {
         run(IndexWorker.sameRedo(folder, now.tags)!!)
         assertEquals(listOf(b), read)
         assertNull(IndexWorker.sameRedo(folder, IndexWorker.buildRequest(folder).tags))
+    }
+
+    // @spec LIB-IDX-026
+    @Test
+    fun paused_nothingIsRead_untilResumed() {
+        val index = IndexLibraryUseCase(library, work.workManager, external)
+        fun pass() = work.workManager.getWorkInfosForUniqueWork("index_$folder").get().last()
+        run(IndexWorker.buildRequest(folder))
+        read.clear()
+        val redo = IndexWorker.buildRequest(folder, force = true, onlyDocUri = b)
+        work.workManager.enqueueUniqueWork("index_$folder", ExistingWorkPolicy.KEEP, redo).result.get()
+
+        // A second tap finds nothing left to keep.
+        runBlocking { repeat(2) { index.pause() } }
+        assertEquals(WorkInfo.State.CANCELLED, pass().state)
+        run(IndexWorker.buildRequest(folder, force = true))
+        assertEquals(emptyList<String>(), read)
+
+        runBlocking { index.resume() }
+        run(IndexWorker.sameRedo(folder, pass().tags)!!)
+        assertEquals("the re-index that was under way goes on", listOf(b), read)
+
+        val resumed = pass().id
+        runBlocking { index.resume() }
+        assertEquals("nothing to resume", resumed, pass().id)
+    }
+
+    // @spec LIB-IDX-026, LIB-EXT-003
+    @Test
+    fun aPdfFromAnotherApp_openedWhilePaused_isReadOnceReadingGoesOn() {
+        val index = IndexLibraryUseCase(library, work.workManager, external)
+        val lent = DocumentsContract.buildDocumentUri(AUTHORITY, "vol:Docs/lent.pdf")
+        val now = System.currentTimeMillis()
+        val request = IndexWorker.buildExternalRequest(lent, "lent.pdf", openedAt = now)
+        runBlocking {
+            db.externalOpenDao().upsert(ExternalOpenEntity("$lent", "lent.pdf", lastOpenedAt = now, persisted = true))
+            index.pause()
+        }
+        run(request)
+        assertEquals(emptyList<String>(), read)
+
+        val shown = context.getSystemService(NotificationManager::class.java)
+        shown.notify(PAUSED_NOTIFICATION_ID, readingNotification(context, "Reading is paused", "", ReadingButton.RESUME))
+        // Any way out of the pause, here a folder that is added.
+        runBlocking { AddFolderUseCase(library, work.workManager, index)(DocumentsContract.buildTreeDocumentUri(AUTHORITY, "vol:Other")) }
+        assertEquals(0, shadowOf(shown).size())
+        assertEquals(1, work.workManager.getWorkInfosForUniqueWork("index_external_$lent").get().size)
+        run(request)
+        assertEquals(listOf("$lent"), read)
+        val row = runBlocking { db.documentDao().getByUri("$lent")!! }
+        assertEquals(DocumentEntity.STATUS_INDEXED to true, row.status to (row.ephemeralExpiresAt!! >= now + IndexWorker.EPHEMERAL_TTL_MS))
+
+        // Nothing is left to read, so nothing is started.
+        work.workManager.cancelAllWork().result.get()
+        runBlocking { index.pause(); index.resume() }
+        assertTrue(work.workManager.getWorkInfosForUniqueWork("index_external_$lent").get().all { it.state.isFinished })
+    }
+
+    // @spec LIB-IDX-026, LIB-IDX-027
+    @Test
+    fun aFileWhoseReadingIsStopped_waits_andIsNoCrash() {
+        onRead = { if (it == b) throw CancellationException() }
+        runCatching { run(IndexWorker.buildRequest(folder)) }
+        assertEquals(DocumentEntity.STATUS_PENDING, status(b))
+        assertEquals(0, runBlocking { db.documentDao().getByUri(b)!!.indexAttempts })
+
+        onRead = {}
+        run(IndexWorker.buildRequest(folder))
+        assertEquals(List(3) { DocumentEntity.STATUS_INDEXED }, listOf(a, b, c).map { status(it) })
+    }
+
+    // @spec LIB-IDX-010
+    @Test
+    fun askingTwiceForAReindex_doesNotStartItOver() = runBlocking {
+        val index = IndexLibraryUseCase(library, work.workManager, external)
+        fun waiting() = work.workManager.getWorkInfosForUniqueWork("index_$folder").get()
+            .filterNot { it.state.isFinished }.map { IndexWorker.redoTag(it.tags) }
+        val one = IndexWorker.buildRequest(folder, force = true, onlyDocUri = b)
+        work.workManager.enqueueUniqueWork("index_$folder", ExistingWorkPolicy.KEEP, one).result.get()
+
+        index.reindex(folder)
+        val first = waiting().single()
+        assertTrue("the whole folder, not only the one document", first!!.endsWith(" "))
+        Thread.sleep(5)
+        index.reindex(folder)
+        assertEquals("files that are done stay done", listOf(first), waiting())
+    }
+
+    // @spec LIB-IDX-026
+    @Test
+    fun aFileLeftByADeadApp_waitsLikeTheOthers() {
+        runBlocking {
+            db.documentDao().upsert(
+                DocumentEntity(
+                    uri = a, filename = "a.pdf", treeUri = "$folder", status = DocumentEntity.STATUS_INDEXING,
+                    lastModified = 1, sizeBytes = 1, indexAttempts = 1,
+                )
+            )
+        }
+        var seen: Pair<String, Int>? = null
+        onRead = { if (it == b) seen = runBlocking { db.documentDao().getByUri(a)!! }.run { status to indexAttempts } }
+        run(IndexWorker.buildRequest(folder))
+        assertEquals(DocumentEntity.STATUS_PENDING to 1, seen)
+        assertEquals(DocumentEntity.STATUS_INDEXED, status(a))
+    }
+
+    // @spec LIB-IDX-027
+    @Test
+    fun stop_endsAllReading_untilTheNextCheck() = runBlocking {
+        val saf = SafRepository(context, InMemoryPreferences())
+        val index = IndexLibraryUseCase(LibraryRepository(saf, db.documentDao()), work.workManager, external)
+        listOf("index_$folder", "index_external_x").forEach {
+            work.workManager.enqueueUniqueWork(it, ExistingWorkPolicy.KEEP, IndexWorker.buildRequest(folder)).result.get()
+        }
+        index.stop()
+        val left = work.workManager.getWorkInfosByTag(IndexWorker.TAG).get()
+        assertEquals(List(2) { WorkInfo.State.CANCELLED }, left.map { it.state })
+        assertTrue(saf.lastAutoRescanAt.first() > 0)
+        assertNull("a stop is no pause", saf.readingPaused.first())
+    }
+
+    // @spec LIB-IDX-025
+    @Test
+    fun theNotificationsButtons_areSymbolsWithANameToRead() {
+        val shown = readingNotification(context, "Indexing PDFs", "1 / 2", ReadingButton.PAUSE, ReadingButton.STOP)
+        assertEquals(listOf("Pause", "Stop"), shown.actions.map { it.title.toString() })
+        assertEquals(
+            listOf(R.drawable.ic_notification_pause, R.drawable.ic_notification_stop),
+            shown.actions.map { it.getIcon().resId },
+        )
+        assertArrayEquals(intArrayOf(0, 1), shown.extras.getIntArray(Notification.EXTRA_COMPACT_ACTIONS))
+        assertNull("with a session it would become a media player", shown.extras.get(Notification.EXTRA_MEDIA_SESSION))
+    }
+
+    // @spec NAV-024
+    @Test
+    fun aFolderThatCannotBeRead_isTriedAgainAtTheNextStart() {
+        runBlocking { library.setLastAutoRescanAt(5L) }
+        run(IndexWorker.buildRequest(DocumentsContract.buildTreeDocumentUri("com.lumen.test.gone", "sd:")))
+        assertEquals(0L, runBlocking { saf.lastAutoRescanAt.first() })
     }
 
     // @spec LIB-IDX-018
@@ -368,6 +518,8 @@ class IndexWorkerTest {
                     cursor.addRow(arrayOf<Any>("vol:Docs/b.pdf", "b.pdf", "application/pdf", 1L, 1L))
                     cursor.addRow(arrayOf<Any>("vol:Docs/Work", "Work", Document.MIME_TYPE_DIR, 1L, 0L))
                 }
+                "vol:Docs/lent.pdf" ->
+                    cursor.addRow(arrayOf<Any>("vol:Docs/lent.pdf", "lent.pdf", "application/pdf", 1L, 1L))
                 "vol:Docs/Work" ->
                     cursor.addRow(arrayOf<Any>("vol:Docs/Work/c.pdf", "c.pdf", "application/pdf", 1L, 1L))
             }

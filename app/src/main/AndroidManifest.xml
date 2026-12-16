@@ -96,6 +96,11 @@
                 android:resource="@xml/widget_search_info" />
         </receiver>
 
+        <!-- Pause, stop and resume in the notification -->
+        <receiver
+            android:name=".worker.ReadingControlReceiver"
+            android:exported="false" />
+
         <!-- Keeps permission to read a PDF that another app lent, without copying it -->
         <service
             android:name=".data.fs.HeldReadJob"
