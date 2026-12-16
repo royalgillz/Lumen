@@ -190,4 +190,4 @@ development happens on the `develop` branch.
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE).
+AGPL-3.0 — see [LICENSE](LICENSE). Lumen draws PDF pages with [MuPDF](https://mupdf.com/), which is published under the same license. The other libraries keep their own licenses.

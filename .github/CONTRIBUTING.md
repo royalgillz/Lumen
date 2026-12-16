@@ -41,4 +41,4 @@ The stack is locked. Do not substitute libraries without discussing in an issue 
 
 ## License
 
-By contributing you agree that your contributions will be licensed under the Apache-2.0 license.
+By contributing you agree that your contributions will be licensed under the AGPL-3.0 license.
