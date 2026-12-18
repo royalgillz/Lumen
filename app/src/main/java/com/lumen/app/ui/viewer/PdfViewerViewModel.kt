@@ -157,10 +157,21 @@ class PdfViewerViewModel @Inject constructor(
     var lastViewedPage: Int = -1
         private set
 
+    /** The page this document opened at, and whether the reader has left it since. */
+    private var openedPage = -1
+    private var hasTurnedPage = false
+
     /** Zoom and place of the view of the document at `first`, left by a view that was taken
      *  away. Taken once: a later view of the same document must not go back to it. */
     // @spec VIEW-SESS-004
-    var leftPosition: Pair<String, PdfDocumentView.Position?>? = null
+    private var leftPosition: Pair<String, PdfDocumentView.Position?>? = null
+
+    /** The next view can name the same place by its neighbour page, which turns no page. */
+    // @spec VIEW-RESUME-002
+    fun viewReleased(uri: String, position: PdfDocumentView.Position?) {
+        leftPosition = uri to position
+        if (!hasTurnedPage) openedPage = -1
+    }
 
     fun takePosition(uri: String): PdfDocumentView.Position? =
         leftPosition?.takeIf { it.first == uri }?.second.also { leftPosition = null }
@@ -203,6 +214,8 @@ class PdfViewerViewModel @Inject constructor(
             releaseUnrecordedExternalGrant()
             resumePage = null
             lastViewedPage = -1
+            openedPage = -1
+            hasTurnedPage = false
             followedLinks.clear()
             savePageJob?.cancel()
             resetSearch()
@@ -386,7 +399,12 @@ class PdfViewerViewModel @Inject constructor(
                 externalRecordMutex.withLock {
                     val now = System.currentTimeMillis()
                     val updated = documentDao.markOpened(uriStr, now)
-                    if (updated == 0) {
+                    if (updated > 0) {
+                        // Edited since it was read: not left to the next check, hours away.
+                        // @spec LIB-IDX-028
+                        documentDao.getByUri(uriStr)?.takeIf { textIsOutdated(it) }
+                            ?.let { indexLibrary.again(Uri.parse(it.treeUri)) }
+                    } else {
                         // A VIEW intent can carry the tree-less document
                         // form of a file the library stores tree-form —
                         // exact-string markOpened misses it. Match by
@@ -421,7 +439,16 @@ class PdfViewerViewModel @Inject constructor(
                             // the surfaces agree the doc was read.
                             if (libraryUri != null) documentDao.markOpened(libraryUri, now)
                             recordExternalOpen(parsedUri, uriStr, now, locked)
-                            if (copy != null && lentCopy) externalDocuments.handOver(copy, uriStr)
+                            if (copy != null && lentCopy) {
+                                // Its reading place comes along, not the page just opened.
+                                // @spec VIEW-RESUME-002
+                                if (openedUri.value == uriStr && !hasTurnedPage && (resumePage ?: -1) < 0) {
+                                    savePageJob?.cancel()
+                                    safRepository.mergeLastPage(copy, uriStr)
+                                    resumePage = safRepository.getLastPage(uriStr) ?: -1
+                                }
+                                externalDocuments.handOver(copy, uriStr)
+                            }
                         } else {
                             // The page this address opened on must not replace
                             // the one the copy offers to resume.
@@ -872,7 +899,8 @@ class PdfViewerViewModel @Inject constructor(
             // an index pass that ends in between does no harm.
             // @spec VIEW-MATCH-003
             val doc = runCatching { documentDao.getByUri(docUri) }.getOrNull()
-            val pages = if (doc != null && doc.pageCount > 0) {
+            val outdated = doc != null && textIsOutdated(doc)
+            val pages = if (doc != null && doc.pageCount > 0 && !outdated) {
                 searchRepository.searchPagesInDocument(sanitized, docUri)
             } else {
                 emptyList()
@@ -885,8 +913,8 @@ class PdfViewerViewModel @Inject constructor(
             _matchPages.value = pages
             if (pages.isEmpty()) {
                 // A document that is not or not completely in the index (being read,
-                // failed, encrypted, or not kept): scan the open file's text instead.
-                val scanned = if (doc?.status == DocumentEntity.STATUS_INDEXED) emptyList() else {
+                // failed, encrypted, not kept, or edited since): scan the open file's text instead.
+                val scanned = if (doc?.status == DocumentEntity.STATUS_INDEXED && !outdated) emptyList() else {
                     scanOpenDocument(trimmed, preferredPage ?: 0)
                 }
                 ensureActive()
@@ -1240,6 +1268,8 @@ class PdfViewerViewModel @Inject constructor(
     /** Where the file of [uri] is now: a password PDF that was saved or found in the library
      *  stays open at its old address, which Lumen may no longer read. */
     // @spec LIB-EXT-025
+    val movedTo: StateFlow<Map<String, String>> = externalDocuments.movedTo
+
     fun addressNow(uri: String): String = externalDocuments.movedTo.value[uri] ?: uri
 
     /** Runs [write] with the address that the user data of [uri] belongs to now, under the
@@ -1282,6 +1312,18 @@ class PdfViewerViewModel @Inject constructor(
         }
     }
 
+    private var outdatedText: Pair<Any, Boolean>? = null
+
+    /** Whether the file of the indexed [doc] holds other text than the index. Asked once per
+     *  opening and stored text: some storage apps answer slowly. */
+    // @spec VIEW-MATCH-010
+    private suspend fun textIsOutdated(doc: DocumentEntity): Boolean {
+        if (doc.status != DocumentEntity.STATUS_INDEXED || doc.lastModified <= 0 && doc.sizeBytes <= 0) return false
+        val asked = listOf(currentRenderer, doc.uri, doc.lastModified, doc.sizeBytes)
+        outdatedText?.takeIf { it.first == asked }?.let { return it.second }
+        return externalDocuments.fileChanged(doc.uri).also { outdatedText = asked to it }
+    }
+
     // ── Reading progress ──────────────────────────────────────────────────────
 
     private var savePageJob: Job? = null
@@ -1293,6 +1335,14 @@ class PdfViewerViewModel @Inject constructor(
      */
     fun noteCurrentPage(uri: String, page: Int) {
         lastViewedPage = page
+        if (openedPage < 0) openedPage = page
+        if (page != openedPage) hasTurnedPage = true
+        // Looking at the page a chat or a search result opened is not reading on: the place
+        // the viewer offers to resume stays until the reader turns a page.
+        // @spec VIEW-RESUME-002
+        // A page this file does not have is the place of an older file at the same address.
+        val pages = currentRenderer?.pageCount ?: Int.MAX_VALUE
+        if (!hasTurnedPage && (resumePage ?: -1) in 0 until pages) return
         savePageJob?.cancel()
         savePageJob = appScope.launch {
             delay(400)

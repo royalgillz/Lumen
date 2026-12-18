@@ -593,6 +593,6 @@ internal fun libraryTreeCoversTree(treeUri: String, otherTreeUri: String): Boole
     return isInside(otherId, treeId)
 }
 
-private fun isInside(docId: String, treeId: String): Boolean =
+internal fun isInside(docId: String, treeId: String): Boolean =
     if (treeId.endsWith(":")) docId.length > treeId.length && docId.startsWith(treeId)
     else docId.startsWith("$treeId/")

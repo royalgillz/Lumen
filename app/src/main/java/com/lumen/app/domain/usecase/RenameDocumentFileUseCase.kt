@@ -12,6 +12,7 @@ import com.lumen.app.data.fs.isCaseOnlyRename
 import com.lumen.app.data.fs.isInPlaceRename
 import com.lumen.app.data.fs.isSameFilename
 import com.lumen.app.data.fs.renameTargetFilename
+import com.lumen.app.launcher.RecentShortcutsUpdater
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -26,6 +27,7 @@ class RenameDocumentFileUseCase @Inject constructor(
     @ApplicationContext private val context: Context,
     private val renameDao: RenameDao,
     private val safRepository: SafRepository,
+    private val recentShortcuts: RecentShortcutsUpdater,
 ) {
 
     sealed class Result {
@@ -113,6 +115,7 @@ class RenameDocumentFileUseCase @Inject constructor(
                     "Renamed the file, but updating Lumen's records failed — a re-index will fix it."
                 )
             }
+            recentShortcuts.movePinned(doc.uri, newUri, newFilename)
             Result.Renamed(newUri, newFilename)
         }
 

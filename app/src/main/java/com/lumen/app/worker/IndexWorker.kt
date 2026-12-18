@@ -15,6 +15,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequest
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.lumen.app.data.db.dao.DocumentDao
@@ -36,6 +37,9 @@ import kotlinx.coroutines.withContext
 import java.io.FileNotFoundException
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.runningFold
 
 @HiltWorker
 class IndexWorker @AssistedInject constructor(
@@ -69,7 +73,12 @@ class IndexWorker @AssistedInject constructor(
 
         // One gate for everything that starts reading by itself.
         // @spec LIB-IDX-026
-        if (libraryRepository.readingPaused.first()) return@withContext Result.success()
+        if (libraryRepository.readingPaused.first()) {
+            // Listed all the same, so that Lumen knows it has this PDF.
+            // @spec LIB-EXT-029
+            inputData.getString(KEY_EXTERNAL_DOC_URI)?.let { listExternalDocument(Uri.parse(it)) }
+            return@withContext Result.success()
+        }
         context.getSystemService(NotificationManager::class.java).cancel(PAUSED_NOTIFICATION_ID)
 
         // Single-document ephemeral mode: an external VIEW-intent doc whose
@@ -274,6 +283,26 @@ class IndexWorker @AssistedInject constructor(
         }.getOrDefault(pdf)
     }
 
+    private fun externalExpiry() = inputData.getLong(KEY_OPENED_AT, System.currentTimeMillis()) + EPHEMERAL_TTL_MS
+
+    // @spec LIB-EXT-029
+    private suspend fun listExternalDocument(docUri: Uri) {
+        val pdf = externalDocuments.describe(docUri, inputData.getString(KEY_EXTERNAL_DISPLAY_NAME)) ?: return
+        val uri = docUri.toString()
+        documentDao.addMissing(
+            listOf(
+                DocumentEntity(
+                    uri = uri,
+                    filename = pdf.filename,
+                    lastModified = pdf.lastModified,
+                    sizeBytes = pdf.sizeBytes,
+                    ephemeralExpiresAt = externalExpiry(),
+                )
+            )
+        )
+        documentDao.setEphemeralExpiry(uri, externalExpiry())
+    }
+
     /**
      * Ephemeral mode: index exactly one externally-opened document under a
      * rolling 7-day TTL. treeUri stays the '' sentinel so no folder-scoped
@@ -300,7 +329,7 @@ class IndexWorker @AssistedInject constructor(
             ?: return Result.failure()
         if (!showProgress(pdf.filename)) return Result.retry()
 
-        val expiresAt = inputData.getLong(KEY_OPENED_AT, System.currentTimeMillis()) + EPHEMERAL_TTL_MS
+        val expiresAt = externalExpiry()
         // Restamp an existing row UP FRONT: the re-index merge deliberately
         // carries the row's OLD expiry for the whole multi-minute pass, and a
         // concurrent purge trigger (every folder pass runs one) must never
@@ -336,6 +365,8 @@ class IndexWorker @AssistedInject constructor(
     companion object {
         /** Tag on every index request — the handle for cancelling all index work. */
         const val TAG = "index"
+        /** Tag on the requests for one PDF of another app, which no folder count includes. */
+        const val EXTERNAL_TAG = "index_external"
         const val KEY_FOLDER_URI = "folder_uri"
         const val KEY_PROGRESS = "progress"
         const val KEY_TOTAL = "total"
@@ -355,6 +386,8 @@ class IndexWorker @AssistedInject constructor(
         const val EPHEMERAL_TTL_MS = 7L * 24 * 60 * 60 * 1000
 
         private const val REDO_TAG = "redo:"
+
+        const val FOLDER_TAG = "folder:"
         private const val NOTIFICATION_ID = 1001
 
         /** Android refused the foreground service in this process; don't ask again. */
@@ -381,6 +414,7 @@ class IndexWorker @AssistedInject constructor(
                     )
                 )
                 .addTag(TAG)
+                .addTag("$FOLDER_TAG$folderUri")
                 .apply { if (redoBefore > 0) addTag("$REDO_TAG$redoBefore ${onlyDocUri.orEmpty()}") }
                 .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.SECONDS)
                 .build()
@@ -422,10 +456,35 @@ class IndexWorker @AssistedInject constructor(
                     )
                 )
                 .addTag(TAG)
+                .addTag(EXTERNAL_TAG)
                 .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.SECONDS)
                 .build()
     }
 }
+
+/** How far the reading of all folders is, as (finished, total); null before the first PDF.
+ *  WorkManager forgets the numbers of a pass that ends, so they are kept here until no folder
+ *  is being read: otherwise the count falls back when the first of two is done. */
+// @spec SEARCH-STAT-005
+internal fun Flow<List<WorkInfo>>.readingProgress(): Flow<Pair<Int, Int>?> =
+    runningFold(emptyMap<String, Pair<Int, Int>>()) { seen, infos ->
+        if (infos.none { it.state == WorkInfo.State.RUNNING && IndexWorker.EXTERNAL_TAG !in it.tags }) {
+            return@runningFold emptyMap()
+        }
+        // A folder counts once: a second pass of it takes the place of the finished one.
+        infos.sortedByDescending { it.state.isFinished }.mapNotNull { info ->
+            val folder = info.tags.firstOrNull { it.startsWith(IndexWorker.FOLDER_TAG) } ?: info.id.toString()
+            val total = info.progress.getInt(IndexWorker.KEY_TOTAL, 0)
+            when (info.state) {
+                WorkInfo.State.SUCCEEDED -> seen[folder]?.let { it.second to it.second }
+                WorkInfo.State.RUNNING, WorkInfo.State.ENQUEUED ->
+                    if (total > 0) info.progress.getInt(IndexWorker.KEY_PROGRESS, 0) to total else seen[folder]
+                else -> null
+            }?.let { folder to it }
+        }.toMap()
+    }.map { passes ->
+        if (passes.isEmpty()) null else passes.values.sumOf { it.first } to passes.values.sumOf { it.second }
+    }
 
 /** Whether a scanned file can be trusted as unchanged against its stored row.
  *  Providers that never populate COLUMN_LAST_MODIFIED report 0 — trusting

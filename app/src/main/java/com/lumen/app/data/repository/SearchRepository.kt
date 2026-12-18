@@ -3,6 +3,7 @@ package com.lumen.app.data.repository
 import android.net.Uri
 import android.provider.DocumentsContract
 import com.lumen.app.data.db.FtsQuerySanitizer
+import com.lumen.app.data.fs.isInside
 import com.lumen.app.data.db.dao.BookmarkDao
 import com.lumen.app.data.db.dao.DocumentDao
 import com.lumen.app.data.db.dao.NoteSearchRow
@@ -61,7 +62,7 @@ class SearchRepository @Inject constructor(
         // the filter can run inside the SQL, before the row cap.
         val filterByFolder = filters.folderIds.isNotEmpty()
         val selectedTreeUris = if (filterByFolder) {
-            documentDao.distinctTreeUris().filter { treeUriToFolderId(it) in filters.folderIds }
+            filteredTreeUris(filters)
         } else {
             emptyList()
         }
@@ -315,7 +316,7 @@ class SearchRepository @Inject constructor(
         }
         if (words.size < 2) return@withContext emptyList()
 
-        val treeUris = documentDao.distinctTreeUris().filter { treeUriToFolderId(it) in filters.folderIds }
+        val treeUris = filteredTreeUris(filters)
         if (filters.folderIds.isNotEmpty() && treeUris.isEmpty()) return@withContext emptyList()
         val filterByFolder = if (filters.folderIds.isEmpty()) 0 else 1
         val minIndexedAt = filters.indexedWithin.cutoffMillis()
@@ -461,19 +462,20 @@ class SearchRepository @Inject constructor(
         else NormalizedMatcher.containsAdjacent(target, phrase)
 
     /** The document-name match targets of SEARCH-QRY-004: the extension-stripped
-     *  normalized basename, plus the normalized custom title when one exists.
-     *  Derived titles are not matched — they come from indexed page text. */
+     *  normalized basename, plus the normalized title the document is shown with. */
     // @spec SEARCH-QRY-014
     private fun nameMatchTargets(row: SearchDocumentRow): List<String> =
-        listOfNotNull(row.filename.substringBeforeLast('.'), row.customTitle)
-            .map(TextNormalizer::normalize)
-            .filter { it.isNotEmpty() }
+        shownNames(row).map(TextNormalizer::normalize).filter { it.isNotEmpty() }
+
+    // An automatic title can come from the file's title field, which no page needs to contain.
+    private fun shownNames(row: SearchDocumentRow): List<String> =
+        listOfNotNull(row.filename.substringBeforeLast('.'), row.customTitle ?: row.derivedTitle)
 
     /** The name-boost targets: those, and the same names with the punctuation that
      *  normalization deletes as spaces, so "lease" starts a word of "2024-lease.pdf". */
     // @spec SEARCH-RANK-006
     private fun nameBoostTargets(row: SearchDocumentRow): List<String> =
-        nameMatchTargets(row) + listOfNotNull(row.filename.substringBeforeLast('.'), row.customTitle).map { name ->
+        nameMatchTargets(row) + shownNames(row).map { name ->
             TextNormalizer.normalize(
                 name.map { if (TextNormalizer.isDeleted(it)) ' ' else it }.joinToString("")
             )
@@ -533,6 +535,15 @@ class SearchRepository @Inject constructor(
             ""
         }
     }
+
+    /** The library folders of the filter, and those inside them: a folder added on its own
+     *  keeps its PDFs when the folder around it is added too. */
+    // @spec SEARCH-FLT-002
+    private suspend fun filteredTreeUris(filters: SearchFilters): List<String> =
+        documentDao.distinctTreeUris().filter { treeUri ->
+            val id = treeUriToFolderId(treeUri)
+            filters.folderIds.any { it == id || isInside(id, it) }
+        }
 
     private fun treeUriToFolderId(treeUri: String): String {
         if (treeUri.isBlank()) return ""

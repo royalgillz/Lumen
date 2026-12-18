@@ -39,6 +39,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import android.provider.DocumentsContract
 import android.widget.Toast
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Sort
@@ -85,6 +86,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
@@ -98,7 +100,9 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -124,6 +128,7 @@ import com.lumen.app.ui.common.quantity
 import com.lumen.app.ui.common.readingProgressLabel
 import com.lumen.app.ui.common.rememberTextFieldValue
 import com.lumen.app.ui.search.ExternalRecentRow
+import com.lumen.app.ui.search.indexingText
 import com.lumen.app.data.fs.renameTargetFilename
 import com.lumen.app.domain.usecase.RenameDocumentFileUseCase
 import kotlinx.coroutines.flow.StateFlow
@@ -143,7 +148,7 @@ fun LibraryScreen(
     val foldersOrNull by viewModel.folders.collectAsState()
     val documents = documentsOrNull.orEmpty()
     val folders = foldersOrNull.orEmpty()
-    val isIndexing by viewModel.isIndexing.collectAsState()
+    val isReading by viewModel.isReading.collectAsState()
     val lostPermissionFolders by viewModel.lostPermissionFolders.collectAsState()
     val sortOrder by viewModel.sortOrder.collectAsState()
     val bookmarkCounts by viewModel.bookmarkCounts.collectAsState()
@@ -159,10 +164,11 @@ fun LibraryScreen(
 
     val snackbarHostState = remember { SnackbarHostState() }
     val gridMode by viewModel.gridMode.collectAsState()
-    val isContentLoaded = documentsOrNull != null && foldersOrNull != null && gridMode != null
+    val otherAppPdfs by viewModel.otherAppPdfs.collectAsState()
+    val isContentLoaded =
+        documentsOrNull != null && foldersOrNull != null && gridMode != null && otherAppPdfs != null
     val gridColumns = libraryGridColumns(LocalConfiguration.current.screenWidthDp)
     var bookmarkedOnly by rememberSaveable { mutableStateOf(false) }
-    val otherAppPdfs by viewModel.otherAppPdfs.collectAsState()
     var otherAppsChosen by rememberSaveable { mutableStateOf<Boolean?>(null) }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
@@ -241,7 +247,7 @@ fun LibraryScreen(
             if (!isContentLoaded) {
                 // First load still in flight — render nothing rather than flashing
                 // the "No folders added yet" state at a populated library.
-            } else if (folders.isEmpty() && documents.isEmpty() && otherAppPdfs.isEmpty()) {
+            } else if (folders.isEmpty() && documents.isEmpty() && otherAppPdfs.isNullOrEmpty()) {
                 // A phone on its side is too low for it.
                 Column(
                     modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
@@ -251,9 +257,10 @@ fun LibraryScreen(
                 }
             } else {
                 val noFolders = folders.isEmpty() && documents.isEmpty()
-                LazyColumn(modifier = Modifier.fillMaxSize()) {
+                // The last row can be scrolled clear of the "Indexing…" bar, which lies over the list.
+                LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 72.dp)) {
                     val showsOtherApps = otherAppsItems(
-                        pdfs = otherAppPdfs,
+                        pdfs = otherAppPdfs.orEmpty(),
                         selected = otherAppsChosen ?: noFolders,
                         customTitles = customTitles,
                         onSelect = { otherAppsChosen = it },
@@ -265,7 +272,7 @@ fun LibraryScreen(
                     } else if (noFolders) {
                         item { LibraryEmptyState(onPick = { folderPickerLauncher.launch(it) }) }
                     } else if (documents.isEmpty()) {
-                        item { NothingIndexedState(isIndexing = isIndexing, onIndexNow = { viewModel.indexNow() }) }
+                        item { NothingIndexedState(isIndexing = isReading, onIndexNow = { viewModel.indexNow() }) }
                     } else {
                         // Part of the list: with many failed files it is taller than the screen.
                         // @spec LIB-HLTH-001
@@ -308,21 +315,22 @@ fun LibraryScreen(
         }
 
         AnimatedVisibility(
-            visible = isIndexing,
+            visible = isReading,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(horizontal = 12.dp, vertical = 12.dp),
             enter = fadeIn(),
             exit = fadeOut(),
         ) {
-            IndexingBottomBar()
+            val progress by viewModel.indexingProgress.collectAsState()
+            IndexingBottomBar(indexingText(progress))
         }
-        SnackbarHost(hostState = snackbarHostState, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (isIndexing) 70.dp else 0.dp))
+        SnackbarHost(hostState = snackbarHostState, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (isReading) 70.dp else 0.dp))
     }
 }
 
 @Composable
-private fun IndexingBottomBar() {
+private fun IndexingBottomBar(label: String) {
     val pulse = rememberInfiniteTransition(label = "indexing-pulse")
     val alpha by pulse.animateFloat(
         initialValue = 0.35f,
@@ -346,7 +354,7 @@ private fun IndexingBottomBar() {
                     .size(9.dp)
                     .background(MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = alpha), RoundedCornerShape(20.dp))
             )
-            Text("Indexing in background…", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
+            Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
         }
     }
 }
@@ -478,7 +486,10 @@ internal fun IndexHealthCard(
                 // @spec LIB-HLTH-004
                 // With large text the button beside a file name would leave it no room.
                 val largeText = LocalDensity.current.fontScale >= 1.3f
-                (encrypted + errored).forEach { doc ->
+                val problems = encrypted + errored
+                // They are all built at once: hundreds would stop the app for a moment.
+                var shownProblems by rememberSaveable { mutableIntStateOf(20) }
+                problems.take(shownProblems).forEach { doc ->
                     val locked = doc.status == DocumentEntity.STATUS_ENCRYPTED
                     val action = @Composable {
                         TextButton(
@@ -530,6 +541,11 @@ internal fun IndexHealthCard(
                     }
                     if (largeText) action()
                 }
+                if (problems.size > shownProblems) {
+                    TextButton(onClick = { shownProblems += 50 }) {
+                        Text("Show more (${problems.size - shownProblems} left)", fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
         }
     }
@@ -560,7 +576,7 @@ private fun DocumentRow(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 3.dp)
-            .combinedClickable(onClick = onTap, onLongClick = onLongPress),
+            .combinedClickable(onClick = onTap, onLongClickLabel = "Rename", onLongClick = onLongPress),
         shape = RoundedCornerShape(12.dp),
         tonalElevation = 1.dp,
     ) {
@@ -624,6 +640,8 @@ private fun DocumentRow(
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.primary,
+                            // The icon says it already.
+                            modifier = Modifier.clearAndSetSemantics { },
                         )
                     }
                 }
@@ -654,7 +672,7 @@ private fun DocumentGridCard(
     onLongPress: () -> Unit,
 ) {
     Surface(
-        modifier = modifier.combinedClickable(onClick = onTap, onLongClick = onLongPress),
+        modifier = modifier.combinedClickable(onClick = onTap, onLongClickLabel = "Rename", onLongClick = onLongPress),
         shape = RoundedCornerShape(12.dp),
         tonalElevation = 1.dp,
     ) {
@@ -717,6 +735,8 @@ private fun DocumentGridCard(
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.primary,
+                            // The icon says it already.
+                            modifier = Modifier.clearAndSetSemantics { },
                         )
                     }
                 }
@@ -728,6 +748,7 @@ private fun DocumentGridCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
+                            .semantics { contentDescription = quantity(doc.pageCount, "page") }
                             .padding(6.dp)
                             .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f), RoundedCornerShape(4.dp))
                             .padding(horizontal = 4.dp, vertical = 1.dp),
@@ -775,6 +796,8 @@ private fun statusLabel(doc: DocumentEntity): String {
     }
     val indexedAgo = if (doc.status == DocumentEntity.STATUS_INDEXED && doc.indexedAt != null) {
         val days = TimeUnit.MILLISECONDS.toDays(System.currentTimeMillis() - doc.indexedAt).toInt()
+            // The phone's clock was ahead when it was read.
+            .coerceAtLeast(0)
         when {
             days == 0 -> " · indexed today"
             days == 1 -> " · indexed yesterday"
@@ -1056,7 +1079,13 @@ private fun DetailRow(label: String, value: String) {
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+        Text(
+            value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f).padding(start = 16.dp),
+        )
     }
 }
 
@@ -1203,6 +1232,9 @@ internal fun RenameDocumentDialog(
 ) {
     // @spec LIB-TTL-010 — typed input and the toggle survive rotation.
     var input by rememberSaveable { mutableStateOf(currentTitle) }
+    // A longer name stays whole, also when the PDF gets a shorter title meanwhile: Save can
+    // give this text to the file itself.
+    val limit = rememberSaveable { maxOf(120, currentTitle.length) }
     var renameFile by rememberSaveable { mutableStateOf(false) }
     val gate = fileRename?.gate
     val fileMode = renameFile && fileRename != null
@@ -1216,7 +1248,7 @@ internal fun RenameDocumentDialog(
                 OutlinedTextField(
                     value = fieldValue,
                     onValueChange = {
-                        fieldValue = it.copy(it.text.take(120))
+                        fieldValue = it.copy(it.text.take(limit))
                         input = fieldValue.text
                     },
                     singleLine = true,
@@ -1632,6 +1664,7 @@ internal fun LazyListScope.libraryDocumentsItems(
                         sortOptionLabels.forEach { (order, label) ->
                             DropdownMenuItem(
                                 text = { Text(label) },
+                                modifier = Modifier.semantics { selected = order == sortOrder },
                                 leadingIcon = {
                                     if (order == sortOrder) {
                                         Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))

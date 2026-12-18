@@ -8,16 +8,11 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Hand-off channel for search requests arriving from launcher surfaces
- * (static shortcut, widget, ACTION_PROCESS_TEXT): MainActivity submits, and
- * every live search surface applies the request. Requests are STICKY — never
- * cleared by a consumer: any number of SearchViewModel instances (Search tab +
- * merged Documents screen can coexist on the back stack) each track their own
- * last-handled id and converge on the same query, so a hidden instance can
- * never starve the visible one. Staleness is handled by a freshness window
- * instead of consumption: hand-offs are applied within moments of submission,
- * so a collector created long after (process restore replaying an old
- * ViewModel, a much-later navigation) must ignore the request rather than
- * resurrect it.
+ * (static shortcut, widget, ACTION_PROCESS_TEXT): MainActivity submits, and the
+ * search screen that is shown applies the request. Requests are never cleared:
+ * the screen remembers the id it handled, and a freshness window keeps a screen
+ * that appears much later (process restore, a Lumen left behind another app) from
+ * acting on an old one.
  */
 object PendingSearch {
     data class Request(val query: String, val id: Long, val elapsedAt: Long)

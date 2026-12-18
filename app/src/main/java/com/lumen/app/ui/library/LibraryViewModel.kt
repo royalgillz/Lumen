@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.work.ExistingWorkPolicy
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.lumen.app.data.db.dao.BookmarkDao
 import com.lumen.app.data.db.dao.DocumentDao
@@ -25,6 +26,7 @@ import com.lumen.app.domain.usecase.IndexLibraryUseCase
 import com.lumen.app.domain.usecase.RenameDocumentFileUseCase
 import com.lumen.app.ui.common.folderDisplayName
 import com.lumen.app.worker.IndexWorker
+import com.lumen.app.worker.readingProgress
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +45,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.update
 
 @HiltViewModel
 class LibraryViewModel @Inject constructor(
@@ -64,13 +68,17 @@ class LibraryViewModel @Inject constructor(
 
     /** The PDFs from other apps that Lumen can open again, last opened first. */
     // @spec LIB-OTH-001
-    val otherAppPdfs: StateFlow<List<ExternalOpenEntity>> = externalOpenDao.observeRecent(ExternalOpenDao.ALL)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val otherAppPdfs: StateFlow<List<ExternalOpenEntity>?> = externalOpenDao.observeRecent(ExternalOpenDao.ALL)
+        .map<List<ExternalOpenEntity>, List<ExternalOpenEntity>?> { it }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     // Null until the first emission so the UI can tell "loading" from "empty"
     // and not flash the no-folders state at a populated library.
     val documents: StateFlow<List<DocumentEntity>?> = libraryRepository.documents
-        .map<List<DocumentEntity>, List<DocumentEntity>?> { it }
+        // Written several times for every scanned page and shown nowhere: without it such a
+        // list equals the last one, and a large library is not sorted again on the main thread.
+        .map<List<DocumentEntity>, List<DocumentEntity>?> { docs -> docs.map { it.copy(indexAttempts = 0) } }
+        .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     val folders: StateFlow<Set<Uri>?> = libraryRepository.folders
@@ -83,6 +91,31 @@ class LibraryViewModel @Inject constructor(
         .getWorkInfosByTagFlow("index")
         .map { infos -> infos.any { !it.state.isFinished } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    /** What the screens show as "Indexing…": work that runs or is about to start, not work
+     *  that waits for its next try. */
+    // @spec SEARCH-STAT-006
+    val isReading: StateFlow<Boolean> = workManager
+        .getWorkInfosByTagFlow("index")
+        .map { infos ->
+            infos.any { it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED && it.runAttemptCount == 0 }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    /** Whether library folders are being read, not only a PDF from another app. */
+    // @spec SEARCH-STAT-002
+    val isReadingFolders: StateFlow<Boolean> = workManager
+        .getWorkInfosByTagFlow("index")
+        .map { infos -> infos.any { it.state == WorkInfo.State.RUNNING && IndexWorker.EXTERNAL_TAG !in it.tags } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    // Kept while the tab exists, so that the count does not fall back on return.
+    // shortcut: a screen first opened after a folder was done starts without it, share one flow if they must agree
+    // @spec SEARCH-STAT-005
+    val indexingProgress: StateFlow<Pair<Int, Int>?> = workManager
+        .getWorkInfosByTagFlow("index")
+        .readingProgress()
+        .stateIn(viewModelScope, SharingStarted.Lazily, null)
 
     // @spec LIB-IDX-026
     val readingPaused: StateFlow<Boolean> = libraryRepository.readingPaused
@@ -134,6 +167,10 @@ class LibraryViewModel @Inject constructor(
     // @spec SEARCH-STAT-003
     fun checkFolders() {
         appScope.launch {
+            val folders = libraryRepository.folders.first()
+            if (!withContext(Dispatchers.IO) { folders.all { pdfScanner.canScan(it) } }) {
+                _notice.value = UNREADABLE_FOLDER
+            }
             indexLibrary.resume()
             indexLibrary(ExistingWorkPolicy.REPLACE)
             externalDocuments.readUnfinished()
@@ -160,8 +197,14 @@ class LibraryViewModel @Inject constructor(
         }
     }
 
-    // Document detail sheet
-    val selectedDocument = MutableStateFlow<DocumentEntity?>(null)
+    // Document detail sheet: the row itself, so an open sheet shows when its PDF is ready.
+    // @spec LIB-DET-002
+    private val selectedUri = MutableStateFlow<String?>(null)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val selectedDocument: StateFlow<DocumentEntity?> = selectedUri
+        .flatMapLatest { uri -> if (uri == null) flowOf(null) else documentDao.observeByUri(uri) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     private val _selectedDocOcrPages = MutableStateFlow(0)
     val selectedDocOcrPages: StateFlow<Int> = _selectedDocOcrPages
@@ -219,8 +262,11 @@ class LibraryViewModel @Inject constructor(
         }
     }
 
-    fun showDocumentDetail(doc: DocumentEntity) { selectedDocument.value = doc }
-    fun hideDocumentDetail() { selectedDocument.value = null }
+    fun showDocumentDetail(doc: DocumentEntity) { selectedUri.value = doc.uri }
+    fun hideDocumentDetail() { selectedUri.value = null }
+
+    /** For a host that shows only [uri]: a selection of another document goes. */
+    fun hideDetailOfOthers(uri: String) { selectedUri.update { it?.takeIf { selected -> selected == uri } } }
 
     /** "Remove from Lumen" for a PDF from another app. */
     // @spec LIB-EXT-023
@@ -236,7 +282,7 @@ class LibraryViewModel @Inject constructor(
     // @spec LIB-REN-007
     fun showDocumentDetailByUri(uri: String) {
         viewModelScope.launch {
-            documentDao.getByUri(uri)?.let { selectedDocument.value = it }
+            if (documentDao.getByUri(uri) != null) selectedUri.value = uri
         }
     }
 

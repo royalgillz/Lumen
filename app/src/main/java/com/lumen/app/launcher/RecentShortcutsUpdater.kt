@@ -75,24 +75,47 @@ class RecentShortcutsUpdater @Inject constructor(
             val manager = context.getSystemService(ShortcutManager::class.java) ?: return
             val room = (manager.maxShortcutCountPerActivity - STATIC_SHORTCUT_COUNT)
                 .coerceAtLeast(0)
-            manager.dynamicShortcuts = seeds.take(room).map { toShortcut(it) }
+            // A new PDF at the old address of a renamed one must not take over its pinned icon.
+            // @spec SEARCH-ENTRY-009
+            val pinned = manager.pinnedShortcuts.associate { it.id to it.intent?.dataString }
+            manager.dynamicShortcuts = seeds.take(room).map { seed ->
+                var id = RecentShortcutNames.shortcutIdFor(seed.uri)
+                while ((pinned[id] ?: seed.uri) != seed.uri) id += "x"
+                toShortcut(seed, id)
+            }
         }
     }
 
-    private fun toShortcut(seed: Seed): ShortcutInfo {
+    /** An icon the user put on the home screen keeps its own address, so it follows a renamed
+     *  file here. Found by that address: its id stays the one of the very first. */
+    // @spec SEARCH-ENTRY-009
+    fun movePinned(oldUri: String, newUri: String, filename: String) {
+        runCatching {
+            val manager = context.getSystemService(ShortcutManager::class.java) ?: return
+            val moved = manager.pinnedShortcuts.filter { it.intent?.dataString == oldUri }
+                .map { ShortcutInfo.Builder(context, it.id).named(filename).setIntent(openIntent(newUri)).build() }
+            if (moved.isNotEmpty()) manager.updateShortcuts(moved)
+        }
+    }
+
+    private fun ShortcutInfo.Builder.named(label: String) =
+        setShortLabel(RecentShortcutNames.capLabel(label))
+            .setLongLabel(RecentShortcutNames.capLabel(label, RecentShortcutNames.LONG_LABEL_MAX))
+
+    private fun openIntent(uri: String) =
+        Intent(Intent.ACTION_VIEW, Uri.parse(uri)).setClass(context, MainActivity::class.java)
+
+    private fun toShortcut(seed: Seed, id: String): ShortcutInfo {
         // Icon: page-0 thumbnail only when already cached — rendering one here
         // would open the PDF and contend for the render permit just to decorate
         // a launcher menu. Cache miss falls back to the app icon.
         val icon = ThumbnailCache.get(ThumbnailCache.key(seed.uri, 0))
             ?.let { Icon.createWithBitmap(it) }
             ?: Icon.createWithResource(context, R.mipmap.ic_launcher)
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(seed.uri))
-            .setClass(context, MainActivity::class.java)
-        return ShortcutInfo.Builder(context, RecentShortcutNames.shortcutIdFor(seed.uri))
-            .setShortLabel(RecentShortcutNames.capLabel(seed.label))
-            .setLongLabel(RecentShortcutNames.capLabel(seed.label, RecentShortcutNames.LONG_LABEL_MAX))
+        return ShortcutInfo.Builder(context, id)
+            .named(seed.label)
             .setIcon(icon)
-            .setIntent(intent)
+            .setIntent(openIntent(seed.uri))
             .build()
     }
 

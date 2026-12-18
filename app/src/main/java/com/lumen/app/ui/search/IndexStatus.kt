@@ -84,18 +84,26 @@ internal fun StatusLogo(isIndexing: Boolean, isPaused: Boolean, onClick: () -> U
     }
 }
 
+/** "Indexing 5 of 40…", once the first PDF is being read. */
+// @spec SEARCH-STAT-005
+internal fun indexingText(progress: Pair<Int, Int>?): String =
+    progress?.let { (done, total) -> "Indexing ${minOf(done + 1, total)} of $total…" } ?: "Indexing…"
+
 /** "352 of 360 PDFs ready", and what the others are waiting for. */
 // @spec SEARCH-STAT-002
 internal fun indexStatusLines(
     statuses: List<String>,
     isIndexing: Boolean,
-    hasFolders: Boolean = true,
+    // false while only a PDF from another app is read, which is not one of [statuses].
+    readsFolders: Boolean = isIndexing,
     isPaused: Boolean = false,
+    progress: Pair<Int, Int>? = null,
 ): List<String> {
     if (statuses.isEmpty()) return listOf(
         when {
+            isPaused -> "Reading is paused"
             !isIndexing -> "No PDFs in your library yet"
-            hasFolders -> "Looking for your PDFs…"
+            readsFolders -> "Looking for your PDFs…"
             else -> "Reading a PDF from another app…"
         }
     )
@@ -106,7 +114,13 @@ internal fun indexStatusLines(
     return listOfNotNull(
         if (indexed == statuses.size) if (indexed == 1) "Your PDF is ready" else "All $indexed PDFs ready"
         else "$indexed of ${quantity(statuses.size, "PDF")} ready",
-        if (waiting > 0) "$waiting still " + (if (isIndexing) "being read" else "to be read") else null,
+        when {
+            readsFolders && progress != null -> indexingText(progress)
+            waiting > 0 -> "$waiting still " + if (readsFolders) "being read" else "to be read"
+            readsFolders -> "Looking for new PDFs…"
+            else -> null
+        },
+        if (isIndexing && !readsFolders) "Reading a PDF from another app…" else null,
         indexWarningLine(locked, failed),
         if (isPaused) "Reading is paused" else null,
     )
@@ -125,6 +139,8 @@ internal fun IndexStatusSheet(
     val documents by viewModel.documents.collectAsState()
     val folders by viewModel.folders.collectAsState()
     val isPaused by viewModel.readingPaused.collectAsState()
+    val progress by viewModel.indexingProgress.collectAsState()
+    val readsFolders by viewModel.isReadingFolders.collectAsState()
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
@@ -133,8 +149,8 @@ internal fun IndexStatusSheet(
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
         ) {
-            val lines = documents?.let { docs -> 
-                indexStatusLines(docs.map { it.status }, isIndexing, hasFolders = folders?.isEmpty() != true, isPaused = isPaused)
+            val lines = documents?.let { docs ->
+                indexStatusLines(docs.map { it.status }, isIndexing, readsFolders, isPaused, progress)
             }.orEmpty()
             Text(
                 lines.firstOrNull().orEmpty(),
@@ -146,7 +162,7 @@ internal fun IndexStatusSheet(
                 Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Spacer(Modifier.height(16.dp))
-            if (isIndexing) {
+            if (readsFolders) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             } else if (folders?.isEmpty() == true && !isPaused) {
                 Button(onClick = { onDismiss(); onAddFolder() }) { Text("Add a folder") }

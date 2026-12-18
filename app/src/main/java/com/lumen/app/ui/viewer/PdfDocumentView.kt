@@ -847,7 +847,8 @@ class PdfDocumentView @JvmOverloads constructor(
             }
             drawHighlightsForPage(canvas, i, docRect)
             if (i == selectionPage) drawSelection(canvas, docRect)
-            prefetchLinks(i)
+            // After its picture: links of pages that only flew by would keep the renderer busy.
+            if (layers.base(i) != null) prefetchLinks(i)
         }
         // Visible pages queue for the renderer ahead of their off-screen neighbours.
         for (i in visible) scheduleBaseRender(i)

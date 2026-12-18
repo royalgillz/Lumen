@@ -1,6 +1,7 @@
 package com.lumen.app.data.repository
 
 import android.content.Context
+import android.provider.DocumentsContract
 import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
@@ -49,9 +50,12 @@ class SearchRepositoryTest {
         vararg pages: String,
         status: String = DocumentEntity.STATUS_INDEXED,
         indexedAt: Long? = 1L,
+        folder: String? = null,
+        title: String? = null,
     ) {
         val docId = db.documentDao().upsert(
-            DocumentEntity(uri = "content://d/$filename", filename = filename, status = status, indexedAt = indexedAt)
+            DocumentEntity(uri = "content://d/$filename", filename = filename, status = status, indexedAt = indexedAt, derivedTitle = title,
+                treeUri = folder?.let { DocumentsContract.buildTreeDocumentUri("docs", it).toString() }.orEmpty())
         )
         pages.forEachIndexed { i, text ->
             val pageId = db.pageDao().insert(PageEntity(docId = docId, pageNumber = i))
@@ -62,6 +66,29 @@ class SearchRepositoryTest {
     private suspend fun search(query: String, sort: SortOrder = SortOrder.RELEVANCE): SearchRepository.Output =
         SearchRepository(db.pageTextDao(), db.documentDao(), db.bookmarkDao(), Dispatchers.Default)
             .search(query, FtsQuerySanitizer.sanitize(query)!!, SearchFilters(sortOrder = sort))
+
+    // The title can come from the file's title field and stand on no page.
+    // @spec SEARCH-QRY-004
+    @Test
+    fun theAutomaticTitle_isFound() = runBlocking {
+        add("DOC-20260428-WA0006.pdf", "monthly rent", title = "Lease Meyer")
+        add("other.pdf", "something else")
+        assertEquals(listOf("DOC-20260428-WA0006.pdf"), files(search("lease meyer")))
+    }
+
+    // A folder added on its own keeps its PDFs when the folder around it is added too.
+    // @spec SEARCH-FLT-002
+    @Test
+    fun aFolderFilter_includesTheLibraryFoldersInsideIt() = runBlocking {
+        add("outer.pdf", "walrus", folder = "primary:Documents")
+        add("inner.pdf", "walrus", folder = "primary:Documents/School")
+        add("other.pdf", "walrus", folder = "primary:Documents2")
+        suspend fun inFolder(id: String) = SearchRepository(db.pageTextDao(), db.documentDao(), db.bookmarkDao(), Dispatchers.Default)
+            .search("walrus", FtsQuerySanitizer.sanitize("walrus")!!, SearchFilters(folderIds = setOf(id))).results.map { it.filename }.toSet()
+        assertEquals(setOf("outer.pdf", "inner.pdf"), inFolder("primary:Documents"))
+        assertEquals(setOf("inner.pdf"), inFolder("primary:Documents/School"))
+        assertEquals(setOf("outer.pdf", "inner.pdf", "other.pdf"), inFolder("primary:"))
+    }
 
     private fun files(output: SearchRepository.Output) = output.results.map(SearchResult::filename)
 

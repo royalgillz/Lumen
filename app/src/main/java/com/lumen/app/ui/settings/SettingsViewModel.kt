@@ -16,6 +16,7 @@ import com.lumen.app.data.repository.LibraryRepository
 import com.lumen.app.di.ApplicationScope
 import com.lumen.app.domain.model.ExternalOpensGate
 import com.lumen.app.domain.model.ScorerVariant
+import com.lumen.app.ui.common.folderDisplayName
 import com.lumen.app.ui.library.UNREADABLE_FOLDER
 import com.lumen.app.ui.library.alreadyIncludedMessage
 import com.lumen.app.ui.navigation.NavLayoutMode
@@ -88,6 +89,10 @@ class SettingsViewModel @Inject constructor(
     fun setNavLayout(layout: NavLayoutMode) {
         appScope.launch { safRepository.saveNavLayout(layout.name) }
     }
+
+    // @spec SET-DATA-003
+    val readingPaused: StateFlow<Boolean> = libraryRepository.readingPaused
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
     val lostPermissionFolders: StateFlow<Set<Uri>> = libraryRepository.lostPermissionFolders
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
@@ -184,6 +189,8 @@ class SettingsViewModel @Inject constructor(
                 return@launch
             }
             indexLibrary.reindex(treeUri)
+            // @spec SET-DATA-004
+            _notice.value = "Re-indexing “${folderDisplayName(treeUri)}”"
         }
     }
 }

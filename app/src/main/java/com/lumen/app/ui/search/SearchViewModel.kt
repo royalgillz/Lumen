@@ -21,7 +21,6 @@ import com.lumen.app.di.ApplicationScope
 import com.lumen.app.BuildConfig
 import com.lumen.app.domain.model.ExternalOpensGate
 import com.lumen.app.domain.model.IndexedWithin
-import com.lumen.app.domain.model.PendingSearch
 import com.lumen.app.domain.model.ScorerVariant
 import com.lumen.app.domain.model.RecentDocument
 import com.lumen.app.domain.model.SearchFilters
@@ -61,6 +60,7 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.flow.transformLatest
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
@@ -91,13 +91,10 @@ class SearchViewModel @Inject constructor(
         SearchFilters(
             folderIds = savedState.get<Array<String>>("folders").orEmpty().toSet(),
             indexedWithin = IndexedWithin.valueOf(savedState["within"] ?: IndexedWithin.ANY_TIME.name),
+            ocrOnly = savedState["ocr"] ?: false,
+            sortOrder = SortOrder.valueOf(savedState["sort"] ?: SortOrder.RELEVANCE.name),
         )
     )
-
-    // Bumps to the consumed request's id when a launcher hand-off lands, so the
-    // hosting screen can focus the search field; 0 = nothing arrived yet.
-    private val _focusRequests = MutableStateFlow(0L)
-    val focusRequests: StateFlow<Long> = _focusRequests
 
     private val _results = MutableStateFlow<List<SearchResult>>(emptyList())
     val results: StateFlow<List<SearchResult>> = _results
@@ -277,20 +274,12 @@ class SearchViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
 
     init {
-        // Launcher hand-off (static shortcut, widget, ACTION_PROCESS_TEXT):
-        // the request is sticky — each live instance applies it at most once
-        // (per-instance handled id) and only while fresh, so a hidden instance
-        // can never starve the visible one; every live surface converges on
-        // the same query. An empty query means "just clear, ready to type".
-        // @spec SEARCH-UI-008
+        // A folder that leaves the library takes its filter with it: nothing would match any more.
+        // @spec SEARCH-FLT-001
         viewModelScope.launch {
-            var lastHandledId = 0L
-            PendingSearch.request.collect { request ->
-                if (request != null && request.id != lastHandledId && PendingSearch.isFresh(request)) {
-                    lastHandledId = request.id
-                    query.value = request.query
-                    _focusRequests.value = request.id
-                }
+            safRepository.folderUris.collect { uris ->
+                val ids = uris.mapTo(HashSet(), ::folderIdFromTreeUri)
+                filters.update { it.copy(folderIds = it.folderIds intersect ids) }
             }
         }
 
@@ -328,6 +317,10 @@ class SearchViewModel @Inject constructor(
             flowOf(ScorerVariant.DEFAULT)
         }
 
+        // A search from before Android ended the app: its place in the list can lie in the lower
+        // part, so its first answer brings both parts.
+        // @spec SEARCH-UI-028
+        val isRestored = query.value.isNotBlank()
         @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
         combine(query, filters, scorerVariant) { q, f, v -> Triple(q.trim(), f, v) }
             .onEach { (q, _, _) ->
@@ -343,18 +336,20 @@ class SearchViewModel @Inject constructor(
                 // come together, so the screen does not say "no results" in between.
                 // @spec SEARCH-SOME-004
                 val found = outcome is SearchOutcome.Success && outcome.output.results.isNotEmpty()
-                if (found) {
+                val inTwoParts = found && !(isRestored && _shownSearch.value == null)
+                if (inTwoParts) {
                     // Those of the previous search do not belong below these results.
                     if (search != _shownSearch.value) _someWords.value = emptyList()
                     emit(search to outcome)
                 }
                 _someWords.value = runSomeWords(search, outcome)
-                if (!found) emit(search to outcome)
+                if (!inTwoParts) emit(search to outcome)
             }
             .onEach { (search, outcome) ->
                 _shownSearch.value = search
                 show(outcome)
-                _isSearching.value = false
+                // A letter typed meanwhile has its own search to come, which ends the loading state.
+                if (search.first == query.value.trim() && search.second == filters.value) _isSearching.value = false
             }
             .launchIn(viewModelScope)
 
@@ -384,6 +379,8 @@ class SearchViewModel @Inject constructor(
             .onEach { f ->
                 savedState["folders"] = f.folderIds.toTypedArray()
                 savedState["within"] = f.indexedWithin.name
+                savedState["ocr"] = f.ocrOnly
+                savedState["sort"] = f.sortOrder.name
                 try {
                     safRepository.saveFilterOcrOnly(f.ocrOnly)
                     safRepository.saveFilterSortOrder(f.sortOrder.name)

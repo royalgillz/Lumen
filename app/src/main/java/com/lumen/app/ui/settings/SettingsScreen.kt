@@ -101,6 +101,7 @@ fun SettingsScreen(
     var folderPendingRemoval by rememberSaveable { mutableStateOf<String?>(null) }
     val haptic = LocalHapticFeedback.current
     val folders by viewModel.folders.collectAsState()
+    val readingPaused by viewModel.readingPaused.collectAsState()
     val lostPermissionFolders by viewModel.lostPermissionFolders.collectAsState()
     val themeMode by viewModel.themeMode.collectAsState()
     val scorerVariant by viewModel.scorerVariant.collectAsState()
@@ -171,9 +172,15 @@ fun SettingsScreen(
                         "saved access to PDFs you opened from other apps.\n\n" +
                         "Kept: your PDF files, folders, bookmarks and notes, the names you gave " +
                         "documents, reading positions and recent searches.\n\n" +
-                        "Lumen builds the index again by itself while your folders stay connected. It " +
-                        "starts when you open the app, about 6 hours after its last check. To start " +
-                        "sooner, tap Index now in your library. PDFs you opened from other apps " +
+                        // A pause outlasts the deletion.
+                        (if (readingPaused) {
+                            "Reading is paused. Lumen builds the index again when you resume or tap " +
+                                "Index now in your library. "
+                        } else {
+                            "Lumen builds the index again by itself while your folders stay connected. It " +
+                                "starts when you open the app, about 6 hours after its last check. To start " +
+                                "sooner, tap Index now in your library. "
+                        }) + "PDFs you opened from other apps " +
                         "won't come back by themselves.",
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                 )
@@ -222,7 +229,7 @@ fun SettingsScreen(
         Spacer(Modifier.height(16.dp))
 
         SectionLabel("Data")
-        DataCard(onDeleteIndex = { showDeleteConfirm = true })
+        DataCard(readingPaused, onDeleteIndex = { showDeleteConfirm = true })
         Spacer(Modifier.height(12.dp))
         IndexedFoldersCard(
             folders = folders,
@@ -431,7 +438,7 @@ private fun PrivacyRow(icon: @Composable (Color) -> Unit, title: String, subtitl
 }
 
 @Composable
-private fun DataCard(onDeleteIndex: () -> Unit) {
+private fun DataCard(readingPaused: Boolean, onDeleteIndex: () -> Unit) {
     val haptic = LocalHapticFeedback.current
     Surface(
         modifier = Modifier
@@ -446,7 +453,7 @@ private fun DataCard(onDeleteIndex: () -> Unit) {
             Text(
                 "Deletes the searchable text of your PDFs and your recently opened list. " +
                     "Your PDF files, bookmarks and notes stay. " +
-                    "Lumen builds the index again by itself.\n\n" +
+                    "Lumen builds the index again ${if (readingPaused) "when you resume reading" else "by itself"}.\n\n" +
                     "PDFs you open from other apps stay for 7 days after you last open them. " +
                     "Deleting the index removes those too.",
                 style = MaterialTheme.typography.bodySmall,

@@ -2,6 +2,7 @@ package com.lumen.app.ui.search
 
 import android.app.Application
 import android.os.Looper
+import android.provider.DocumentsContract
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
@@ -63,6 +64,7 @@ class SearchRefreshTest {
     private val screen = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val searches = AtomicInteger()
     private lateinit var db: LumenDatabase
+    private lateinit var saf: SafRepository
     private lateinit var viewModel: SearchViewModel
     private lateinit var newViewModel: () -> SearchViewModel
     private val savedState = SavedStateHandle()
@@ -72,7 +74,7 @@ class SearchRefreshTest {
         db = Room.inMemoryDatabaseBuilder(app, LumenDatabase::class.java).allowMainThreadQueries()
             .setQueryCallback({ sql, _ -> if ("MATCH" in sql) searches.incrementAndGet() }, Runnable::run)
             .build()
-        val saf = SafRepository(
+        saf = SafRepository(
             app,
             PreferenceDataStoreFactory.create(scope = appScope) {
                 File.createTempFile("search", ".preferences_pb").also { it.delete() }
@@ -157,6 +159,8 @@ class SearchRefreshTest {
     // @spec SEARCH-UI-028
     @Test
     fun theSearchAndItsFilters_areThereAgain_afterTheAppWasEnded() {
+        runBlocking { saf.addFolder(docs) }
+        idle(1)
         viewModel.query.value = "walrus"
         val filters = SearchFilters(folderIds = setOf("primary:Docs"), indexedWithin = IndexedWithin.THIS_WEEK)
         viewModel.filters.value = filters
@@ -168,6 +172,21 @@ class SearchRefreshTest {
         assertEquals("walrus", viewModel.query.value)
         assertEquals(filters, viewModel.filters.value)
         await("it runs again") { viewModel.shownSearch.value?.first == "walrus" }
+    }
+
+    private val docs = DocumentsContract.buildTreeDocumentUri("com.android.externalstorage.documents", "primary:Docs")
+
+    // @spec SEARCH-FLT-001
+    @Test
+    fun aFolderThatIsRemoved_leavesTheFilter() {
+        val other = DocumentsContract.buildTreeDocumentUri("com.android.externalstorage.documents", "primary:Other")
+        runBlocking { saf.addFolder(docs); saf.addFolder(other) }
+        idle(1)
+        viewModel.filters.value = SearchFilters(folderIds = setOf("primary:Docs", "primary:Other"), ocrOnly = true)
+        idle(1)
+        runBlocking { saf.removeFolder(docs) }
+        await("only the folder that is left") { viewModel.filters.value.folderIds == setOf("primary:Other") }
+        assertTrue("the other filters stay", viewModel.filters.value.ocrOnly)
     }
 
     // The rows on screen are still the old ones while the next search runs.
@@ -228,15 +247,34 @@ class SearchRefreshTest {
         assertEquals(4, seen.size)
     }
 
+    private fun add(name: String, text: String) = runBlocking {
+        val id = db.documentDao().upsert(DocumentEntity(uri = "content://d/$name", filename = name, status = DocumentEntity.STATUS_INDEXED))
+        val page = db.pageDao().insert(PageEntity(docId = id, pageNumber = 0))
+        db.pageTextDao().insert(PageTextEntity(page, text, text))
+        id
+    }
+
+    // The list keeps its place only when all of it is there at once.
+    // @spec SEARCH-UI-028
+    @Test
+    fun afterTheAppWasEnded_bothPartsOfTheListComeTogether() {
+        add("full.pdf", "walrus diet")
+        add("part.pdf", "a walrus")
+        repeat(3) { add("other$it.pdf", "something else") }
+        viewModel.query.value = "walrus diet"
+        idle(1)
+        viewModel.viewModelScope.cancel()
+
+        viewModel = newViewModel()
+        val seen = mutableListOf<Int>()
+        screen.launch { viewModel.results.collect { if (it.isNotEmpty()) seen += viewModel.someWords.value.size } }
+        await("the results") { seen.isNotEmpty() }
+        assertEquals(1, seen.first())
+    }
+
     // @spec SEARCH-SOME-004
     @Test
     fun pagesWithSomeOfTheWords_arriveWithTheEmptyList_andFollowTheLibrary() {
-        fun add(name: String, text: String) = runBlocking {
-            val id = db.documentDao().upsert(DocumentEntity(uri = "content://d/$name", filename = name, status = DocumentEntity.STATUS_INDEXED))
-            val page = db.pageDao().insert(PageEntity(docId = id, pageNumber = 0))
-            db.pageTextDao().insert(PageTextEntity(page, text, text))
-            id
-        }
         val walrus = add("a.pdf", "a walrus")
         repeat(3) { add("other$it.pdf", "something else") }
         screen.launch { viewModel.results.collect {} }

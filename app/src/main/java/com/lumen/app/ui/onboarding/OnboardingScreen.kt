@@ -1,6 +1,7 @@
 package com.lumen.app.ui.onboarding
 
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.animation.AnimatedContent
@@ -51,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -87,6 +89,14 @@ private val pages = listOf(
     ),
 )
 
+// The last page without a folder: a swipe leads there too.
+// @spec NAV-027
+private val noFolderPage = OnboardingPage(
+    "search",
+    "No folder chosen yet",
+    "Pick one later in Library. Its PDFs become searchable then.",
+)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun OnboardingScreen(
@@ -108,6 +118,15 @@ fun OnboardingScreen(
         uri?.let { viewModel.addFolder(it) }
     }
 
+    val context = LocalContext.current
+    val notice by viewModel.notice.collectAsState()
+    LaunchedEffect(notice) {
+        notice?.let {
+            Toast.makeText(context, it, Toast.LENGTH_LONG).show()
+            viewModel.consumeNotice()
+        }
+    }
+
     val pageScroll = rememberScrollState()
     LaunchedEffect(currentPage) { pageScroll.scrollTo(0) }
 
@@ -117,15 +136,16 @@ fun OnboardingScreen(
             .background(MaterialTheme.colorScheme.background)
             .padding(horizontal = 24.dp, vertical = 16.dp)
             .pointerInput(Unit) {
+                // Decided when the finger lifts: one swipe is one page, however long it is.
+                // @spec NAV-026
                 var drag = 0f
                 detectHorizontalDragGestures(
-                    onDragEnd = { drag = 0f },
-                    onDragCancel = { drag = 0f },
-                ) { _, delta ->
-                    drag += delta
-                    if (drag < -80f && currentPage < pages.lastIndex) { currentPage++; drag = 0f }
-                    else if (drag > 80f && currentPage > 0) { currentPage--; drag = 0f }
-                }
+                    onDragStart = { drag = 0f },
+                    onDragEnd = {
+                        if (drag < -48.dp.toPx() && currentPage < pages.lastIndex) currentPage++
+                        else if (drag > 48.dp.toPx() && currentPage > 0) currentPage--
+                    },
+                ) { _, delta -> drag += delta }
             },
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -166,7 +186,7 @@ fun OnboardingScreen(
                 label = "onboarding_page",
             ) { page ->
                 PageContent(
-                    pages[page],
+                    if (page == pages.lastIndex && folders.isEmpty()) noFolderPage else pages[page],
                     currentPage = page,
                     hasFolder = folders.isNotEmpty(),
                     isIndexing = isIndexing,
@@ -343,7 +363,8 @@ private fun PageContent(
             val detail = when (currentPage) {
                 0 -> "Verified by Android OS permissions. This app cannot make network calls."
                 1 -> "Choose the folder where you keep your PDFs."
-                else -> "Indexing runs in background and search is available right away."
+                else -> if (!hasFolder) "You can also open single PDFs from other apps with Lumen."
+                else "Indexing runs in background and search is available right away."
             }
             Text(
                 text = detail,
@@ -378,7 +399,7 @@ private fun PageContent(
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "Indexing ${done + 1} of $total PDFs…",
+                        text = "Indexing ${minOf(done + 1, total)} of $total PDFs…",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -396,9 +417,9 @@ private fun PageContent(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                else -> {
+                hasFolder -> {
                     Text(
-                        text = if (hasFolder) "Your folder is added." else "You can pick a folder later in Library.",
+                        text = "Your folder is added.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

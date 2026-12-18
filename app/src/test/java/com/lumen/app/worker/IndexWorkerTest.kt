@@ -208,6 +208,10 @@ class IndexWorkerTest {
         }
         run(request)
         assertEquals(emptyList<String>(), read)
+        // Lumen has it, only not its text.
+        // @spec LIB-EXT-029
+        val listed = runBlocking { db.documentDao().getByUri("$lent")!! }
+        assertEquals(DocumentEntity.STATUS_PENDING to now + IndexWorker.EPHEMERAL_TTL_MS, listed.status to listed.ephemeralExpiresAt)
 
         val shown = context.getSystemService(NotificationManager::class.java)
         shown.notify(PAUSED_NOTIFICATION_ID, readingNotification(context, "Reading is paused", "", ReadingButton.RESUME))

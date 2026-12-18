@@ -44,6 +44,7 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -101,6 +102,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
@@ -122,6 +124,7 @@ import com.lumen.app.data.db.entity.DocumentEntity
 import com.lumen.app.data.fs.ExternalAccessPickerTargets
 import com.lumen.app.domain.model.DocumentTitles
 import com.lumen.app.domain.model.IndexedWithin
+import com.lumen.app.domain.model.PendingSearch
 import com.lumen.app.domain.model.RecentDocument
 import com.lumen.app.domain.model.SearchFilters
 import com.lumen.app.domain.model.SearchResult
@@ -155,6 +158,8 @@ fun SearchScreen(
     // detail sheet for the same nav entry — two hosts would show two sheets.
     hostDocumentSheet: Boolean = true,
     extraIdleContent: (LazyListScope.() -> Unit)? = null,
+    // false while [extraIdleContent] still loads: a list that starts without it loses its place.
+    isIdleContentLoaded: Boolean = true,
 ) {
     if (hostDocumentSheet) {
         // Details from a search result's context menu lands here (LIB-REN-007).
@@ -170,13 +175,19 @@ fun SearchScreen(
     val results by viewModel.results.collectAsState()
     val someWords by viewModel.someWords.collectAsState()
     val shownSearch by viewModel.shownSearch.collectAsState()
+    val filters by viewModel.filters.collectAsState()
     // What the rows answer. While the next search runs, the field is ahead of them.
     // @spec SEARCH-UI-025
     val shownQuery = shownSearch?.first ?: query.trim()
     // A new search starts at the top; coming back from a PDF or turning the phone does not.
     // Here and not in the list: a list that appears later would take the place of an old one.
     // @spec SEARCH-UI-026
-    val listState = rememberSaveable(shownSearch, saver = LazyListState.Saver) { LazyListState() }
+    // Keyed by what is asked, which is known before the first answer: after Android ended the
+    // app, the place must outlast that answer.
+    val listState = rememberSaveable(shownQuery, shownSearch?.second ?: filters, saver = LazyListState.Saver) { LazyListState() }
+    // Here as well: the home leaves the screen while the recent searches or results show.
+    // @spec SEARCH-UI-030
+    val idleListState = rememberLazyListState()
     val isSearching by viewModel.isSearching.collectAsState()
     val isTruncated by viewModel.isTruncated.collectAsState()
     val searchFailed by viewModel.searchFailed.collectAsState()
@@ -187,11 +198,10 @@ fun SearchScreen(
     val recentDocuments by viewModel.recentDocuments.collectAsState()
     val expiredKeepFile by viewModel.expiredKeepFile.collectAsState()
     val availableFolders by viewModel.availableFolders.collectAsState()
-    val filters by viewModel.filters.collectAsState()
     val lastPages by libraryViewModel.lastPages.collectAsState()
 
     var isSearchFieldFocused by remember { mutableStateOf(false) }
-    var showFilterSheet by remember { mutableStateOf(false) }
+    var showFilterSheet by rememberSaveable { mutableStateOf(false) }
     var showStatus by rememberSaveable { mutableStateOf(false) }
     if (showStatus) {
         IndexStatusSheet(
@@ -273,18 +283,23 @@ fun SearchScreen(
         }
     }
 
-    // Launcher hand-off: focus the field (bringing the IME up) when a pending
-    // search request lands. The handled id survives rotation so a config
-    // change never re-steals focus for an already-served request.
+    // Launcher hand-off (shortcut, widget, "Search in Lumen"): applied by the screen that is
+    // shown. A Lumen behind another app keeps its own search, because its screen does not
+    // run and finds the request stale on return. The handled id survives turning the phone.
+    // An empty query means "ready to type".
     // @spec SEARCH-UI-008
     val searchFieldFocusRequester = remember { FocusRequester() }
-    val focusRequestId by viewModel.focusRequests.collectAsState()
-    var handledFocusRequestId by rememberSaveable { mutableStateOf(0L) }
-    LaunchedEffect(focusRequestId) {
-        if (focusRequestId != 0L && focusRequestId != handledFocusRequestId) {
-            handledFocusRequestId = focusRequestId
-            searchFieldFocusRequester.requestFocus()
-        }
+    val pendingSearch by PendingSearch.request.collectAsState()
+    var handledSearchId by rememberSaveable { mutableStateOf(0L) }
+    LaunchedEffect(pendingSearch?.id) {
+        val request = pendingSearch ?: return@LaunchedEffect
+        if (request.id == handledSearchId || !PendingSearch.isFresh(request)) return@LaunchedEffect
+        handledSearchId = request.id
+        showFilterSheet = false
+        showStatus = false
+        libraryViewModel.hideDocumentDetail()
+        viewModel.query.value = request.query
+        searchFieldFocusRequester.requestFocus()
     }
 
     val showHistory = isSearchFieldFocused && query.isBlank() && searchHistory.isNotEmpty()
@@ -367,7 +382,8 @@ fun SearchScreen(
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                     trackColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.25f),
                 )
-                Text("Indexing…", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                val progress by libraryViewModel.indexingProgress.collectAsState()
+                Text(indexingText(progress), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
             }
         } else if (isPaused) {
             // A forgotten pause would silently keep new PDFs out of the search.
@@ -424,6 +440,8 @@ fun SearchScreen(
                     isIndexing = isIndexing,
                     onIndexNow = { libraryViewModel.indexNow() },
                     extraContent = extraIdleContent,
+                    listState = idleListState,
+                    isReady = isIdleContentLoaded,
                 )
                 searchFailed -> SearchErrorState()
                 // Keep stale results visible while a refinement is in flight; the
@@ -431,9 +449,13 @@ fun SearchScreen(
                 isSearching && results.isEmpty() && someWords.isEmpty() -> SkeletonResultList()
                 results.isEmpty() && someWords.isEmpty() -> NoResultsState(
                     query = query,
-                    hasActiveFilters = activeFilterCount > 0,
+                    // An order hides nothing.
+                    hasActiveFilters = filters.copy(sortOrder = SortOrder.RELEVANCE) != SearchFilters(),
                     isIndexing = isIndexing,
-                    onOpenLibrary = onOpenLibrary,
+                    // In the merged layout the library is this screen; the keyboard would keep
+                    // the recent searches in front of it.
+                    // @spec NAV-007
+                    onOpenLibrary = { focusManager.clearFocus(); onOpenLibrary() },
                     onClearQuery = { viewModel.query.value = "" },
                     onClearFilters = { viewModel.filters.value = SearchFilters() },
                 )
@@ -783,7 +805,8 @@ internal fun ResultList(
         someWords.filter { it.lineId !in listed }
     }
     // List<Long> rather than Set: autoSaver can round-trip it through the Bundle.
-    var expandedDocIds by rememberSaveable { mutableStateOf(listOf<Long>()) }
+    // @spec SEARCH-UI-031
+    var expandedDocIds by rememberSaveable(query) { mutableStateOf(listOf<Long>()) }
     val entries = remember(results, expandedDocIds) {
         buildResultEntries(results, expandedDocIds.toSet())
     }
@@ -830,6 +853,10 @@ internal fun ResultList(
                         matchingPages = entry.matchingPages,
                         onToggle = {
                             expandedDocIds = if (entry.docId in expandedDocIds) {
+                                // The rows on screen go away, and the list would stay at their number:
+                                // far down in other PDFs. The first item is the count line.
+                                val header = entries.indexOfFirst { it.key == "doc-${entry.docId}" } + 1
+                                if (header < listState.firstVisibleItemIndex) listState.requestScrollToItem(header)
                                 expandedDocIds - entry.docId
                             } else {
                                 expandedDocIds + entry.docId
@@ -1056,7 +1083,9 @@ private fun PageMatchRow(
                         style = MaterialTheme.typography.bodySmall,
                         lineHeight = 19.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
+                        // With very large text two lines end before the match.
+                        // @spec SEARCH-SNIP-005
+                        maxLines = if (LocalDensity.current.fontScale >= 1.5f) 4 else 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
@@ -1494,7 +1523,7 @@ private fun SearchFilterSheet(
     }
 }
 
-private fun folderIdFromTreeUri(uri: Uri): String =
+internal fun folderIdFromTreeUri(uri: Uri): String =
     runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrDefault(uri.toString())
 
 private fun folderLabel(folderId: String, availableFolders: Set<Uri>): String =
@@ -1583,10 +1612,12 @@ private fun SearchEmptyState(
     isIndexing: Boolean = false,
     onIndexNow: () -> Unit = {},
     extraContent: (LazyListScope.() -> Unit)? = null,
+    listState: LazyListState = rememberLazyListState(),
+    isReady: Boolean = true,
 ) {
     // Not loaded yet — render nothing rather than flashing a message at a user
     // whose library is full.
-    if (indexedCount == null || recentDocuments == null) {
+    if (indexedCount == null || recentDocuments == null || !isReady) {
         Box(modifier = Modifier.fillMaxSize())
         return
     }
@@ -1635,6 +1666,7 @@ private fun SearchEmptyState(
     // Has content — make the home screen useful: recent searches + recent documents.
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
+        state = listState,
         contentPadding = PaddingValues(bottom = 24.dp),
     ) {
         if (recentSearches.isNotEmpty()) {

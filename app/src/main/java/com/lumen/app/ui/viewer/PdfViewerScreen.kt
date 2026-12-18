@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -319,6 +320,19 @@ fun PdfViewerScreen(
         onDispose { am.removeTouchExplorationStateChangeListener(listener) }
     }
 
+    // A PDF opened with a password stays at its old address when it is saved or handed over.
+    // If Android ends the app then, that address is dead and only this leads to the PDF.
+    // @spec VIEW-EXT-014
+    var copyUri by rememberSaveable(uri) { mutableStateOf<String?>(null) }
+    val copyAtStart = remember(uri) { copyUri.takeIf { restoredAfterProcessDeath } }
+    val movedTo by viewModel.movedTo.collectAsState()
+    LaunchedEffect(uri, movedTo) { if (copyAtStart == null) copyUri = movedTo[uri] }
+    // Like every move of the viewer it waits while a note is being typed.
+    // @spec VIEW-EXT-012
+    LaunchedEffect(uri, noteDialogBookmarkId) {
+        if (noteDialogBookmarkId == null) copyAtStart?.let { onRenamed(it, filename, savedViewedPage, openSearch()) }
+    }
+
     val pdfDocView = remember { mutableStateOf<PdfDocumentView?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -533,6 +547,8 @@ fun PdfViewerScreen(
 
     val focusManager = LocalFocusManager.current
     fun say(message: String) {
+        // Only the newest matters. One with a button keeps its time.
+        snackbarHostState.currentSnackbarData?.takeIf { it.visuals.actionLabel == null }?.dismiss()
         scope.launch { snackbarHostState.showSnackbar(message) }
     }
     fun openAddress(address: String) = handleExternalLink(context, address) { say("No app can open this link") }
@@ -546,14 +562,14 @@ fun PdfViewerScreen(
     // no-op guard keeps an already-Loaded document from reloading).
     // @spec VIEW-LOCK-001, VIEW-EXT-010
     LaunchedEffect(uri, activePdfPassword, passwordAttempt, deliveryId) {
-        if (!parsedUriIsValid) return@LaunchedEffect
+        if (!parsedUriIsValid || copyAtStart != null) return@LaunchedEffect
         viewModel.openDocument(uri, activePdfPassword, displayName = filename, delivery = deliveryId)
     }
 
     // Another app can hand over a PDF while the details of this one are open.
     // @spec VIEW-SESS-002
     LaunchedEffect(uri) {
-        if (libraryViewModel.selectedDocument.value?.uri != uri) libraryViewModel.hideDocumentDetail()
+        libraryViewModel.hideDetailOfOthers(uri)
     }
 
     // The file can be edited in another app while Lumen is in the background.
@@ -568,6 +584,8 @@ fun PdfViewerScreen(
                 showControls = true
             }
             is PdfViewerViewModel.DocumentState.Failed -> {
+                // Another password would not help.
+                showPasswordPrompt = false
                 showControls = true
             }
             is PdfViewerViewModel.DocumentState.Loaded -> {
@@ -652,7 +670,6 @@ fun PdfViewerScreen(
         // Also compare against initialPage: restoring after process death already
         // opens at the saved page, so offering to "resume" there is noise.
         if (lastPage != pageNumber && lastPage != initialPage) {
-            resumePromptShown = true
             val result = snackbarHostState.showSnackbar(
                 message = "Resume from p. ${lastPage + 1}",
                 actionLabel = "Go",
@@ -661,6 +678,8 @@ fun PdfViewerScreen(
                 withDismissAction = true,
                 duration = SnackbarDuration.Long,
             )
+            // Not before: turning the phone takes the message away, and it must come back.
+            resumePromptShown = true
             if (result == SnackbarResult.ActionPerformed) {
                 pdfDocView.value?.jumpToPage(lastPage, animate = true)
             }
@@ -846,7 +865,7 @@ fun PdfViewerScreen(
             pageJumpInput = ""
         }
         AlertDialog(
-            onDismissRequest = { showPageJump = false },
+            onDismissRequest = { showPageJump = false; pageJumpInput = "" },
             title = { Text("Go to page") },
             text = {
                 TextField(
@@ -1094,7 +1113,7 @@ fun PdfViewerScreen(
                             update = { v -> v.setCanvasColors(canvasBackground, canvasDivider) },
                             // @spec VIEW-SESS-004
                             onRelease = { v ->
-                                viewModel.leftPosition = uri to v.position()
+                                viewModel.viewReleased(uri, v.position())
                                 textSelected = false
                             },
                             modifier = Modifier.fillMaxSize(),
@@ -1152,8 +1171,9 @@ fun PdfViewerScreen(
                                     showControls = true
                                     controlsTouchTick++
                                 }
-                                .width(48.dp)
+                                .widthIn(min = 48.dp)
                                 .padding(vertical = 10.dp),
+                            softWrap = false,
                         )
                         IconButton(
                             onClick = {
@@ -1305,7 +1325,9 @@ fun PdfViewerScreen(
                         }
                         val pageBookmark = bookmarks.firstOrNull { it.pageNumber == displayPage.intValue }
                         val currentPageBookmarked = pageBookmark != null
-                        IconButton(onClick = {
+                        // No page is known while the PDF is locked or could not be opened.
+                        // @spec VIEW-LOCK-003
+                        IconButton(enabled = pageCount.intValue > 0, onClick = {
                             if (pageBookmark?.note.isNullOrBlank()) viewModel.toggleBookmark(displayPage.intValue)
                             else deleteAskId = pageBookmark?.id
                             showControls = true
@@ -1314,7 +1336,8 @@ fun PdfViewerScreen(
                             Icon(
                                 imageVector = if (currentPageBookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
                                 contentDescription = if (currentPageBookmarked) "Remove bookmark" else "Bookmark this page",
-                                tint = if (currentPageBookmarked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                tint = if (currentPageBookmarked) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurface.copy(alpha = if (pageCount.intValue > 0) 1f else 0.38f),
                             )
                         }
                         IconButton(onClick = {
@@ -1427,6 +1450,7 @@ fun PdfViewerScreen(
                                 DropdownMenuItem(
                                     text = { Text("Go to page") },
                                     leadingIcon = { Icon(Icons.Default.Pin, contentDescription = null) },
+                                    enabled = pageCount.intValue > 0,
                                     onClick = {
                                         showOverflowMenu = false
                                         showPageJump = true
@@ -1557,7 +1581,8 @@ fun PdfViewerScreen(
                                     "Type at least 2 letters",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 8.dp),
+                                    // With large text it wraps and leaves the field its half.
+                                    modifier = Modifier.weight(1f, fill = false).padding(horizontal = 8.dp),
                                 )
                             } else if (runningSearch != 0 ||
                                 // Not started yet: the document is still opening.
@@ -1634,7 +1659,8 @@ fun PdfViewerScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 fontFamily = FontFamily.Monospace,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.width(36.dp),
+                                modifier = Modifier.widthIn(min = 36.dp),
+                                softWrap = false,
                                 textAlign = TextAlign.End,
                             )
                         }
@@ -1830,6 +1856,7 @@ private fun PdfErrorScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 32.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,

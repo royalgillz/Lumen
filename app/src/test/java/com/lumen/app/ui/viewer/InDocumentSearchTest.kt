@@ -1,7 +1,13 @@
 package com.lumen.app.ui.viewer
 
 import android.app.Application
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.database.Cursor
+import android.database.MatrixCursor
 import android.graphics.RectF
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
@@ -37,6 +43,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
+import org.robolectric.Robolectric
 
 /**
  * In-document search over a real index. The PDF itself cannot be opened here, so
@@ -51,12 +58,13 @@ class InDocumentSearchTest {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val uri = "content://d/tree/t/document/a"
     private lateinit var db: LumenDatabase
+    private lateinit var saf: SafRepository
     private lateinit var viewModel: PdfViewerViewModel
 
     @Before
     fun setUp() {
         db = Room.inMemoryDatabaseBuilder(app, LumenDatabase::class.java).allowMainThreadQueries().build()
-        val saf = SafRepository(
+        saf = SafRepository(
             app,
             PreferenceDataStoreFactory.create(scope = appScope) {
                 File.createTempFile("viewer", ".preferences_pb").also { it.delete() }
@@ -205,6 +213,44 @@ class InDocumentSearchTest {
         assertEquals(listOf(0, 1, 3, 4, 6, 7, 8), viewModel.matchPages.value)
     }
 
+    // The file has another size than the one that was read.
+    // @spec VIEW-MATCH-010
+    @Test
+    fun anEditedDocument_isNotSearchedInItsOldText() {
+        runBlocking { db.documentDao().update(db.documentDao().getByUri(uri)!!.copy(sizeBytes = 1_000)) }
+        Robolectric.setupContentProvider(OneFile::class.java, "d")
+        OneFile.size = 1_000
+        viewModel.runInDocumentSearch(uri, "walrus")
+        await("the unchanged file") { viewModel.runningSearch.value == 0 }
+        assertEquals(listOf(2, 5, 9), viewModel.matchPages.value)
+
+        runBlocking { db.documentDao().update(db.documentDao().getByUri(uri)!!.copy(sizeBytes = 900)) }
+        viewModel.runInDocumentSearch(uri, "\"walrus\"")
+        await("the edited file") { viewModel.runningSearch.value == 0 }
+        assertEquals(emptyList<Int>(), viewModel.matchPages.value)
+    }
+
+    // @spec VIEW-RESUME-002
+    @Test
+    fun lookingAtTheFirstPage_keepsTheReadingPlace_untilAPageIsTurned() {
+        fun saved() = runBlocking { saf.getLastPage(uri) }
+        runBlocking { saf.saveLastPage(uri, 40) }
+        viewModel.openDocument(uri)
+        await("the saved page is known") { viewModel.resumePage == 40 }
+        viewModel.noteCurrentPage(uri, 0)
+        Thread.sleep(700)
+        assertEquals(40, saved())
+        // The phone was turned, and the new view names the same place by its neighbour page.
+        viewModel.viewReleased(uri, null)
+        viewModel.noteCurrentPage(uri, 2)
+        Thread.sleep(700)
+        assertEquals(40, saved())
+        viewModel.noteCurrentPage(uri, 1)
+        await("a turned page counts") { saved() == 1 }
+        viewModel.noteCurrentPage(uri, 0)
+        await("so does the way back") { saved() == 0 }
+    }
+
     // @spec VIEW-MATCH-006
     @Test
     fun clearingTheQuery_endsTheSearchAtOnce() {
@@ -213,5 +259,20 @@ class InDocumentSearchTest {
         viewModel.clearSearch()
         assertEquals(0, viewModel.runningSearch.value)
         assertEquals(emptyList<Int>(), viewModel.matchPages.value)
+    }
+}
+
+/** Answers for every address with a file of [size]. */
+private class OneFile : ContentProvider() {
+    override fun onCreate() = true
+    override fun query(uri: Uri, projection: Array<String>?, selection: String?, args: Array<String>?, order: String?): Cursor =
+        MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)).apply { addRow(arrayOf<Any>("a.pdf", size)) }
+    override fun getType(uri: Uri) = "application/pdf"
+    override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+    override fun delete(uri: Uri, selection: String?, args: Array<String>?) = 0
+    override fun update(uri: Uri, values: ContentValues?, selection: String?, args: Array<String>?) = 0
+
+    companion object {
+        var size = 0L
     }
 }

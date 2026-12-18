@@ -8,7 +8,8 @@ import androidx.work.WorkManager
 import com.lumen.app.data.fs.SafRepository
 import com.lumen.app.di.ApplicationScope
 import com.lumen.app.domain.usecase.AddFolderUseCase
-import com.lumen.app.worker.IndexWorker
+import com.lumen.app.ui.library.alreadyIncludedMessage
+import com.lumen.app.worker.readingProgress
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.SharingStarted
@@ -17,6 +18,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 @HiltViewModel
 class OnboardingViewModel @Inject constructor(
@@ -40,14 +43,7 @@ class OnboardingViewModel @Inject constructor(
      *  before the first progress report. Drives a determinate progress bar. */
     val indexingProgress: StateFlow<Pair<Int, Int>?> = workManager
         .getWorkInfosByTagFlow("index")
-        .map { infos ->
-            infos.firstOrNull { it.state == WorkInfo.State.RUNNING }
-                ?.progress
-                ?.let { data ->
-                    val total = data.getInt(IndexWorker.KEY_TOTAL, 0)
-                    if (total > 0) data.getInt(IndexWorker.KEY_PROGRESS, 0) to total else null
-                }
-        }
+        .readingProgress()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     // Application scope, not viewModelScope: finishing onboarding navigates with
@@ -55,7 +51,17 @@ class OnboardingViewModel @Inject constructor(
     // add / DataStore write mid-flight — the user's first folder silently vanished.
     // @spec NAV-022
     fun addFolder(uri: Uri) {
-        appScope.launch { addFolderUseCase(uri) }
+        appScope.launch {
+            // @spec LIB-DUP-001
+            addFolderUseCase(uri)?.let { _notice.value = alreadyIncludedMessage(uri, it) }
+        }
+    }
+
+    private val _notice = MutableStateFlow<String?>(null)
+    val notice: StateFlow<String?> = _notice.asStateFlow()
+
+    fun consumeNotice() {
+        _notice.value = null
     }
 
     fun markDone() {

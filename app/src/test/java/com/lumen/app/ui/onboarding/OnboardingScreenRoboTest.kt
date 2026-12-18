@@ -7,13 +7,16 @@ import androidx.activity.result.ActivityResultRegistry
 import androidx.activity.result.ActivityResultRegistryOwner
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityOptionsCompat
@@ -42,6 +45,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import org.robolectric.shadows.ShadowToast
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -128,6 +132,39 @@ class OnboardingScreenRoboTest {
         rule.onNodeWithText("Next").assertHeightIsAtLeast(40.dp).performClick()
         rule.onNodeWithText("Pick folder").assertWidthIsAtLeast(100.dp)
         rule.onNodeWithText("Next").assertHeightIsAtLeast(40.dp).assertWidthIsAtLeast(100.dp)
+    }
+
+    // @spec NAV-026, NAV-027
+    @Test
+    @Config(qualifiers = "w360dp-h800dp")
+    fun oneSwipe_isOnePage_andTheLastPagePromisesNothingWithoutAFolder() {
+        show()
+        fun swipe(dx: Float) = rule.onRoot().performTouchInput {
+            down(center)
+            repeat(20) { moveBy(Offset(dx.dp.toPx() / 20, 0f)) }
+            up()
+        }
+        swipe(-300f)
+        rule.onNodeWithText("Choose your first folder").assertExists()
+        swipe(-20f)
+        rule.onNodeWithText("Choose your first folder").assertExists()
+        swipe(-300f)
+        rule.onNodeWithText("No folder chosen yet").assertExists()
+        rule.onNodeWithText("Building your search index").assertDoesNotExist()
+        swipe(300f)
+        rule.onNodeWithText("Choose your first folder").assertExists()
+    }
+
+    // @spec LIB-DUP-001
+    @Test
+    @Config(qualifiers = "w360dp-h800dp")
+    fun aFolderInsideAnother_isExplained() {
+        val saf = show()
+        runBlocking { saf.addFolder(Uri.parse("content://docs/tree/primary%3A")) }
+        rule.onNodeWithText("Next").performClick()
+        rule.waitUntil(10_000) { rule.onAllNodesWithText("Folder selected").fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText("Folder selected").performClick()
+        rule.waitUntil(10_000) { ShadowToast.getTextOfLatestToast()?.contains("already in your library") == true }
     }
 
     // Nothing after the pick is needed: Skip or a killed app must not lose it.

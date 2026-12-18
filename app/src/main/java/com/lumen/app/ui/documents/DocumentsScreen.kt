@@ -2,6 +2,8 @@ package com.lumen.app.ui.documents
 
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -10,7 +12,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -50,10 +54,12 @@ fun DocumentsScreen(
     val documentsOrNull by libraryViewModel.documents.collectAsState()
     val foldersOrNull by libraryViewModel.folders.collectAsState()
     val gridMode by libraryViewModel.gridMode.collectAsState()
-    val isContentLoaded = documentsOrNull != null && foldersOrNull != null && gridMode != null
+    val otherAppPdfs by libraryViewModel.otherAppPdfs.collectAsState()
+    val isContentLoaded =
+        documentsOrNull != null && foldersOrNull != null && gridMode != null && otherAppPdfs != null
     val documents = documentsOrNull.orEmpty()
     val folders = foldersOrNull.orEmpty()
-    val isIndexing by libraryViewModel.isIndexing.collectAsState()
+    val isReading by libraryViewModel.isReading.collectAsState()
     val sortOrder by libraryViewModel.sortOrder.collectAsState()
     val bookmarkCounts by libraryViewModel.bookmarkCounts.collectAsState()
     val customTitles by libraryViewModel.customTitles.collectAsState()
@@ -63,7 +69,6 @@ fun DocumentsScreen(
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { libraryViewModel.recheckFolderAccess() }
     val gridColumns = libraryGridColumns(LocalConfiguration.current.screenWidthDp)
     var bookmarkedOnly by rememberSaveable { mutableStateOf(false) }
-    val otherAppPdfs by libraryViewModel.otherAppPdfs.collectAsState()
     var otherAppsChosen by rememberSaveable { mutableStateOf<Boolean?>(null) }
     // URI, not entity: survives rotation (rememberSaveable) and re-resolves
     // against the live list so a vanished document simply closes the dialog.
@@ -102,8 +107,16 @@ fun DocumentsScreen(
 
     val libraryIdleContent: LazyListScope.() -> Unit = {
         val noFolders = folders.isEmpty() && documents.isEmpty()
-        val showsOtherApps = isContentLoaded && otherAppsItems(
-            pdfs = otherAppPdfs,
+        // Always there and never without height: a list keeps its place, so an item that joins it
+        // later, or that had no height, is out of sight.
+        // @spec LIB-CNT-007
+        item(key = "lost-access") {
+            Box(Modifier.heightIn(min = 1.dp)) {
+                if (lostPermissionFolders.isNotEmpty()) LostAccessBanner(folderCount = lostPermissionFolders.size)
+            }
+        }
+        val showsOtherApps = otherAppsItems(
+            pdfs = otherAppPdfs.orEmpty(),
             selected = otherAppsChosen ?: noFolders,
             customTitles = customTitles,
             onSelect = { otherAppsChosen = it },
@@ -112,23 +125,13 @@ fun DocumentsScreen(
         )
         if (showsOtherApps) {
             // Nothing of the library folders.
-        } else if (isContentLoaded && noFolders) {
+        } else if (noFolders) {
             item { LibraryEmptyState(onPick = { folderPickerLauncher.launch(it) }) }
-        } else if (isContentLoaded) {
-            // Part of the first item: a list keeps its place, so an item that joins it later is
-            // out of sight.
-            // @spec LIB-CNT-007
-            val lostAccess = @Composable {
-                if (lostPermissionFolders.isNotEmpty()) LostAccessBanner(folderCount = lostPermissionFolders.size)
-            }
+        } else {
             if (documents.isEmpty()) {
-                item {
-                    lostAccess()
-                    NothingIndexedState(isIndexing = isIndexing, onIndexNow = { libraryViewModel.indexNow() })
-                }
+                item { NothingIndexedState(isIndexing = isReading, onIndexNow = { libraryViewModel.indexNow() }) }
             } else {
                 item(key = "index-health") {
-                    lostAccess()
                     IndexHealthCard(
                         documents = documents,
                         folderStats = libraryViewModel.folderStats,
@@ -177,5 +180,6 @@ fun DocumentsScreen(
         // This screen already hosts the detail sheet for this nav entry.
         hostDocumentSheet = false,
         extraIdleContent = libraryIdleContent,
+        isIdleContentLoaded = isContentLoaded,
     )
 }
