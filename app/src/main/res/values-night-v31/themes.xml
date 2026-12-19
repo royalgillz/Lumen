@@ -4,6 +4,10 @@
     <!-- v31 only: from there Android draws the launch screen in the theme chosen in
          Lumen. Older versions follow the system theme, which Lumen may not use. -->
     <style name="Theme.Lumen" parent="android:Theme.Material.Light.NoActionBar">
+        <!-- Android 16's expanded dark theme inverts apps that call themselves light, PDF
+             pages included. Android also takes the colour of the Copy bar from it. -->
+        <!-- @spec SET-APPEAR-010 -->
+        <item name="android:isLightTheme">false</item>
         <item name="android:windowBackground">@color/lumen_deep_forest_bg</item>
     </style>
 </resources>

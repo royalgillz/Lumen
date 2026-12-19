@@ -2,6 +2,7 @@ package com.lumen.app.ui.viewer
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -140,6 +141,7 @@ import androidx.core.view.WindowCompat
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import com.lumen.app.MainActivity
 import com.lumen.app.data.db.FtsQuerySanitizer
 import com.lumen.app.data.db.entity.BookmarkEntity
 import com.lumen.app.data.fs.ExternalAccessOffer
@@ -1716,6 +1718,8 @@ private fun sharePdf(
             Intent.createChooser(send, "Share PDF").apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                // @spec NAV-028
+                putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(ComponentName(context, MainActivity::class.java)))
             },
         )
     } catch (_: ActivityNotFoundException) {

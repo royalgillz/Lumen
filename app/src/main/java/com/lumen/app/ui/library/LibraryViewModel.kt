@@ -97,17 +97,18 @@ class LibraryViewModel @Inject constructor(
     // @spec SEARCH-STAT-006
     val isReading: StateFlow<Boolean> = workManager
         .getWorkInfosByTagFlow("index")
-        .map { infos ->
-            infos.any { it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED && it.runAttemptCount == 0 }
-        }
+        .map { infos -> infos.any { it.isReading() } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
     /** Whether library folders are being read, not only a PDF from another app. */
     // @spec SEARCH-STAT-002
     val isReadingFolders: StateFlow<Boolean> = workManager
         .getWorkInfosByTagFlow("index")
-        .map { infos -> infos.any { it.state == WorkInfo.State.RUNNING && IndexWorker.EXTERNAL_TAG !in it.tags } }
+        .map { infos -> infos.any { it.isReading() && IndexWorker.EXTERNAL_TAG !in it.tags } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    private fun WorkInfo.isReading() =
+        state == WorkInfo.State.RUNNING || state == WorkInfo.State.ENQUEUED && runAttemptCount == 0
 
     // Kept while the tab exists, so that the count does not fall back on return.
     // shortcut: a screen first opened after a folder was done starts without it, share one flow if they must agree
@@ -120,6 +121,16 @@ class LibraryViewModel @Inject constructor(
     // @spec LIB-IDX-026
     val readingPaused: StateFlow<Boolean> = libraryRepository.readingPaused
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    // @spec LIB-IDX-026
+    fun pauseReading() {
+        appScope.launch { indexLibrary.pause() }
+    }
+
+    // @spec LIB-IDX-027
+    fun stopReading() {
+        appScope.launch { indexLibrary.stop() }
+    }
 
     val lostPermissionFolders: StateFlow<Set<Uri>> = libraryRepository.lostPermissionFolders
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())

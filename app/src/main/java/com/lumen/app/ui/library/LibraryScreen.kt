@@ -102,6 +102,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -128,6 +129,7 @@ import com.lumen.app.ui.common.quantity
 import com.lumen.app.ui.common.readingProgressLabel
 import com.lumen.app.ui.common.rememberTextFieldValue
 import com.lumen.app.ui.search.ExternalRecentRow
+import com.lumen.app.ui.search.IndexStatusSheet
 import com.lumen.app.ui.search.indexingText
 import com.lumen.app.data.fs.renameTargetFilename
 import com.lumen.app.domain.usecase.RenameDocumentFileUseCase
@@ -149,6 +151,7 @@ fun LibraryScreen(
     val documents = documentsOrNull.orEmpty()
     val folders = foldersOrNull.orEmpty()
     val isReading by viewModel.isReading.collectAsState()
+    val isPaused by viewModel.readingPaused.collectAsState()
     val lostPermissionFolders by viewModel.lostPermissionFolders.collectAsState()
     val sortOrder by viewModel.sortOrder.collectAsState()
     val bookmarkCounts by viewModel.bookmarkCounts.collectAsState()
@@ -177,10 +180,20 @@ fun LibraryScreen(
         uri?.let { viewModel.addFolder(it) }
     }
 
+    var showStatus by rememberSaveable { mutableStateOf(false) }
+    if (showStatus) {
+        IndexStatusSheet(
+            viewModel = viewModel,
+            onAddFolder = { folderPickerLauncher.launch(null) },
+            onDismiss = { showStatus = false },
+        )
+    }
+
     LibraryDocumentSheetHost(
         viewModel = viewModel,
         onOpenDocument = onOpenDocument,
-        snackbarHostState = snackbarHostState,
+        // The status sheet lies over the message bar.
+        snackbarHostState = snackbarHostState.takeUnless { showStatus },
         onRenameSucceeded = { renameTargetUri = null },
     )
 
@@ -250,7 +263,8 @@ fun LibraryScreen(
             } else if (folders.isEmpty() && documents.isEmpty() && otherAppPdfs.isNullOrEmpty()) {
                 // A phone on its side is too low for it.
                 Column(
-                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                        .padding(bottom = if (isReading || isPaused) 72.dp else 0.dp),
                     verticalArrangement = Arrangement.Center,
                 ) {
                     LibraryEmptyState(onPick = { folderPickerLauncher.launch(it) })
@@ -315,7 +329,7 @@ fun LibraryScreen(
         }
 
         AnimatedVisibility(
-            visible = isReading,
+            visible = isReading || isPaused,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(horizontal = 12.dp, vertical = 12.dp),
@@ -323,14 +337,20 @@ fun LibraryScreen(
             exit = fadeOut(),
         ) {
             val progress by viewModel.indexingProgress.collectAsState()
-            IndexingBottomBar(indexingText(progress))
+            // @spec SEARCH-STAT-004, SEARCH-STAT-007
+            val showsPause = isPaused && !isReading
+            ReadingBottomBar(
+                label = if (showsPause) "Reading is paused" else indexingText(progress),
+                isReading = !showsPause,
+                onClick = { showStatus = true },
+            )
         }
-        SnackbarHost(hostState = snackbarHostState, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (isReading) 70.dp else 0.dp))
+        SnackbarHost(hostState = snackbarHostState, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (isReading || isPaused) 70.dp else 0.dp))
     }
 }
 
 @Composable
-private fun IndexingBottomBar(label: String) {
+private fun ReadingBottomBar(label: String, isReading: Boolean, onClick: () -> Unit) {
     val pulse = rememberInfiniteTransition(label = "indexing-pulse")
     val alpha by pulse.animateFloat(
         initialValue = 0.35f,
@@ -339,6 +359,8 @@ private fun IndexingBottomBar(label: String) {
         label = "alpha",
     )
     Surface(
+        onClick = onClick,
+        modifier = Modifier.semantics { role = Role.Button },
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.primaryContainer,
         tonalElevation = 4.dp,
@@ -349,7 +371,7 @@ private fun IndexingBottomBar(label: String) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Box(
+            if (isReading) Box(
                 modifier = Modifier
                     .size(9.dp)
                     .background(MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = alpha), RoundedCornerShape(20.dp))

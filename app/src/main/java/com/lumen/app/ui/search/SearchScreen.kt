@@ -206,7 +206,6 @@ fun SearchScreen(
     if (showStatus) {
         IndexStatusSheet(
             viewModel = libraryViewModel,
-            isIndexing = isIndexing,
             onAddFolder = onAddFolder,
             onDismiss = { showStatus = false },
         )
@@ -370,7 +369,9 @@ fun SearchScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.primaryContainer)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    // @spec SEARCH-STAT-007
+                    .clickable(role = Role.Button) { showStatus = true }
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {

@@ -30,6 +30,8 @@ class ExternalPdfIntentTest {
         assertTrue(looksLikePdf("application/pdf", "application/octet-stream", opaque))
         assertTrue(looksLikePdf(null, "application/PDF", opaque))
         assertTrue(looksLikePdf(null, null, "content://files/Report.PDF"))
+        assertTrue(looksLikePdf("*/*", "application/octet-stream", opaque, "Invoice.pdf"))
+        assertFalse(looksLikePdf("*/*", "application/octet-stream", opaque, "Letter.docx"))
         assertFalse(looksLikePdf(null, "application/octet-stream", opaque))
         assertFalse(looksLikePdf("text/plain", null, opaque))
     }
@@ -45,10 +47,25 @@ class ExternalPdfIntentTest {
         assertNull(handler("file:///sdcard/Download/a.pdf"))
     }
 
+    // @spec NAV-028
+    @Test
+    fun aSharedPdf_isTakenLikeAnOpenedOne() {
+        val shared = Uri.parse("content://mail/attachments/123")
+        fun share(stream: android.os.Parcelable?) =
+            Intent(Intent.ACTION_SEND).setType("application/pdf").setPackage(context.packageName).putExtra(Intent.EXTRA_STREAM, stream)
+        assertNotNull(context.packageManager.resolveActivity(share(shared), 0))
+        assertEquals(shared, receivedPdfUri(share(shared)))
+        assertEquals(shared, receivedPdfUri(Intent(Intent.ACTION_VIEW, shared)))
+        assertNull("not a file of Lumen's own", receivedPdfUri(share(Uri.parse("file:///data/data/x/databases/y"))))
+        assertNull("no address at all", receivedPdfUri(share(Intent())))
+        assertNull(receivedPdfUri(share(null)))
+    }
+
     // @spec NAV-018
     @Test
     fun launches_reuseTheOpenScreen() {
         val info = context.packageManager.getActivityInfo(ComponentName(context, MainActivity::class.java), 0)
         assertEquals(ActivityInfo.LAUNCH_SINGLE_TOP, info.launchMode)
+        assertEquals(ActivityInfo.DOCUMENT_LAUNCH_NEVER, info.documentLaunchMode)
     }
 }

@@ -44,10 +44,12 @@
 
         <!-- singleTop: a shortcut, the launcher icon, or another app's PDF reuses the
              open screen (onNewIntent) instead of stacking a second copy of the app.
+             documentLaunchMode: Android's share sheet asks for a new copy each time.
              uiMode: Compose restyles itself, so a theme change needs no restart. -->
         <activity
             android:name=".MainActivity"
             android:configChanges="uiMode"
+            android:documentLaunchMode="never"
             android:exported="true"
             android:label="@string/app_name"
             android:launchMode="singleTop"
@@ -61,6 +63,11 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="application/pdf" android:scheme="content" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
             </intent-filter>
             <meta-data
                 android:name="android.app.shortcuts"

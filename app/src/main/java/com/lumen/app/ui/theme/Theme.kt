@@ -46,6 +46,11 @@ internal val LightColorScheme = lightColorScheme(
     error = ErrorRed,
     errorContainer = ErrorContainerLight,
     onErrorContainer = OnErrorContainerLight,
+    // The message bar; Material's own colours for it are purple.
+    // @spec SET-APPEAR-009
+    inverseSurface = InverseSurfaceLight,
+    inverseOnSurface = Color(0xFFEFF2EC),
+    inversePrimary = ForestGreenDark,
     outline = Color(0xFF717971),
 )
 
@@ -76,6 +81,10 @@ internal val DarkColorScheme = darkColorScheme(
     error = ErrorRedDark,
     errorContainer = ErrorContainerDark,
     onErrorContainer = OnErrorContainerDark,
+    // @spec SET-APPEAR-009
+    inverseSurface = OnSurfaceDark,
+    inverseOnSurface = InverseSurfaceLight,
+    inversePrimary = ForestGreen,
     outline = Color(0xFF8B938B),
 )
 

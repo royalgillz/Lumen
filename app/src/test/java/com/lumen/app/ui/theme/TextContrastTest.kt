@@ -30,6 +30,10 @@ class TextContrastTest {
             assertReadable("$name warning", scheme.secondary, surface)
             assertReadable("$name caption", scheme.onSurfaceVariant, surface)
         }
+        // @spec SET-APPEAR-009
+        assertReadable("$name message", scheme.inverseOnSurface, scheme.inverseSurface)
+        assertReadable("$name message button", scheme.inversePrimary, scheme.inverseSurface)
+        assertTrue("$name message button is green", scheme.inversePrimary.run { green > red && green > blue })
         // Page tags sit on a wash of their own colour.
         val pageTag = scheme.secondary.copy(alpha = 0.12f).compositeOver(scheme.surface)
         assertReadable("$name page tag", scheme.secondary, pageTag)

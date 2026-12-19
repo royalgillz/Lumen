@@ -44,6 +44,7 @@ val OnSurfaceLight = Color(0xFF1A1C1A)
 val OnSurfaceDark = Color(0xFFE2E3DE)
 val OnSurfaceVariantLight = Color(0xFF414941)
 val OnSurfaceVariantDark = Color(0xFFC1C9C1)
+val InverseSurfaceLight = Color(0xFF2C322E)
 
 // Error
 val ErrorRed = Color(0xFFBA1A1A)

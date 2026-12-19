@@ -7,12 +7,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -171,15 +173,16 @@ class MainActivity : ComponentActivity() {
     // so the already-handled sticky intent is not pushed again.
     // @spec LIB-REC-004, NAV-012
     private fun processExternalIntent(intent: Intent?, newDelivery: Boolean): ExternalPdf? {
-        if (intent?.action != Intent.ACTION_VIEW) return null
-        val data: Uri = intent.data ?: return null
+        if (intent?.action != Intent.ACTION_VIEW && intent?.action != Intent.ACTION_SEND) return null
+        val data = receivedPdfUri(intent) ?: return notAPdf(newDelivery)
         val path = data.toString()
         val name: String
         if (newDelivery) {
             val mime = runCatching { contentResolver.getType(data) }.getOrNull().orEmpty()
-            if (!looksLikePdf(intent.type, mime, path)) return null
+            val displayName = queryDisplayName(data)
+            if (!looksLikePdf(intent.type, mime, path, displayName)) return notAPdf(newDelivery)
             viewModel.takePersistableReadIfOffered(data, intent.flags)
-            name = queryDisplayName(data)
+            name = displayName
                 ?: data.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
                 ?: "PDF"
             externalPdfName = name
@@ -191,6 +194,13 @@ class MainActivity : ComponentActivity() {
             name = externalPdfName ?: return null
         }
         return ExternalPdf(uri = path, displayName = name, requestId = externalPdfRequestId)
+    }
+
+    /** Without a word, Lumen would just open its first screen. */
+    // @spec NAV-028
+    private fun notAPdf(newDelivery: Boolean): ExternalPdf? {
+        if (newDelivery) Toast.makeText(this, "Couldn't open this as a PDF", Toast.LENGTH_LONG).show()
+        return null
     }
 
     private fun queryDisplayName(uri: Uri): String? = runCatching {
@@ -209,10 +219,23 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/** The PDF another app opens with Lumen or shares to it. A shared file has no filter for
+ *  its address: only `content:` is one that Lumen may read. */
+// @spec NAV-020, NAV-028
+internal fun receivedPdfUri(intent: Intent): Uri? =
+    if (intent.action == Intent.ACTION_SEND) {
+        // The other app fills it in, so it can hold anything.
+        runCatching { IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java) }.getOrNull()
+            ?.takeIf { it.scheme == "content" }
+    } else {
+        intent.data
+    }
+
 /** A VIEW intent is taken as a PDF when the sender, the file's provider, or its
  *  name says so. Senders are often right where a provider answers "unknown". */
 // @spec NAV-020
-internal fun looksLikePdf(intentType: String?, providerType: String?, uri: String): Boolean =
+internal fun looksLikePdf(intentType: String?, providerType: String?, uri: String, fileName: String? = null): Boolean =
     intentType.equals("application/pdf", ignoreCase = true) ||
         providerType.equals("application/pdf", ignoreCase = true) ||
-        uri.endsWith(".pdf", ignoreCase = true)
+        uri.endsWith(".pdf", ignoreCase = true) ||
+        fileName?.endsWith(".pdf", ignoreCase = true) == true

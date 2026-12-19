@@ -1,11 +1,14 @@
 package com.lumen.app.ui.search
 
+import android.os.SystemClock
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -20,10 +23,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -126,12 +131,11 @@ internal fun indexStatusLines(
     )
 }
 
-// @spec SEARCH-STAT-002, SEARCH-STAT-003
+// @spec SEARCH-STAT-002, SEARCH-STAT-003, SEARCH-STAT-007
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun IndexStatusSheet(
     viewModel: LibraryViewModel,
-    isIndexing: Boolean,
     onAddFolder: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -140,7 +144,13 @@ internal fun IndexStatusSheet(
     val folders by viewModel.folders.collectAsState()
     val isPaused by viewModel.readingPaused.collectAsState()
     val progress by viewModel.indexingProgress.collectAsState()
+    val isReading by viewModel.isReading.collectAsState()
     val readsFolders by viewModel.isReadingFolders.collectAsState()
+    // Pause takes the place of "Index now" and Resume: the second tap of a double tap would undo the first.
+    val changedAt = remember(isReading, isPaused) { SystemClock.uptimeMillis() }
+    fun tapped(action: () -> Unit) {
+        if (SystemClock.uptimeMillis() - changedAt > 500) action()
+    }
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
@@ -150,7 +160,7 @@ internal fun IndexStatusSheet(
                 .padding(bottom = 28.dp),
         ) {
             val lines = documents?.let { docs ->
-                indexStatusLines(docs.map { it.status }, isIndexing, readsFolders, isPaused, progress)
+                indexStatusLines(docs.map { it.status }, isReading, readsFolders, isPaused, progress)
             }.orEmpty()
             Text(
                 lines.firstOrNull().orEmpty(),
@@ -162,12 +172,22 @@ internal fun IndexStatusSheet(
                 Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Spacer(Modifier.height(16.dp))
-            if (readsFolders) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            if (isReading) {
+                val count = progress
+                if (readsFolders && count != null) {
+                    LinearProgressIndicator(progress = { count.first.toFloat() / count.second }, modifier = Modifier.fillMaxWidth())
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                Spacer(Modifier.height(16.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Button(onClick = { tapped(viewModel::pauseReading) }) { Text("Pause") }
+                    OutlinedButton(onClick = { tapped(viewModel::stopReading) }) { Text("Stop") }
+                }
             } else if (folders?.isEmpty() == true && !isPaused) {
                 Button(onClick = { onDismiss(); onAddFolder() }) { Text("Add a folder") }
             } else {
-                Button(onClick = { viewModel.checkFolders() }) { Text(if (isPaused) "Resume" else "Index now") }
+                Button(onClick = { tapped(viewModel::checkFolders) }) { Text(if (isPaused) "Resume" else "Index now") }
             }
             Spacer(Modifier.height(16.dp))
             Text(
