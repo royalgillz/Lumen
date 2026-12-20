@@ -33,12 +33,16 @@ Verify this yourself in **Settings → Privacy details** inside the app.
 - Full-text search across your entire PDF library with keyword-highlighted snippets
 - Opens PDFs at the exact matched page with the search term highlighted
 - OCR support for scanned (image-based) PDFs via on-device ML Kit
-- In-viewer search with match navigation
+- Pages with some of your words, when no page has them all
+- PDFs you open from or share from other apps are searchable for 7 days; one tap saves them to Download/Lumen-pdfs
+- In-viewer search with match navigation, and links that open and lead back
+- Pause and stop indexing, from the notification or from the lantern on the search screen
 - Reading progress — resumes where you left off per document
 - Brightness control in the PDF viewer
 - Library management — add folders, track indexing status, see per-document errors
 - Privacy details in Settings — what Lumen can and cannot do, in four plain statements
-- Light and dark theme (Material 3)
+- Light and dark theme (Material 3); PDF pages keep their own colours in both
+- Layouts for landscape and foldables
 - Works on Android 8.0+ (API 26)
 
 ---
@@ -151,11 +155,36 @@ development happens on the `develop` branch.
 
 | Version | Tag | Highlights |
 |---|---|---|
+| **1.3** | `v1.3` | Steady viewer without flicker or blank pages at any zoom, indexing that continues where it stopped and can be paused, PDFs from other apps searchable for 7 days with one-tap save to Download/Lumen-pdfs, search in every script (scans: Latin letters only) that also shows pages with some of your words, links that open and lead back, sharper first pages, a lantern that shows when PDFs are being read, and landscape and foldable layouts. |
 | **1.2** | `v1.2` | Exact-phrase search with quotes and searchable bookmark notes, multi-word text selection in the viewer, embedded PDF metadata titles and author (DB v14), reading progress on recents and library cards, rename-the-file-on-device, file location with open-folder shortcut in document details, a 2-tab merged layout option with a seamless switch, launcher shortcuts / search widget / "Search in Lumen" on selected text, folder quick-picks in onboarding, sharp rendering and working OCR for very tall single-page PDFs, and a large stability pass across rename, indexing, and viewer lifecycle. |
 | **1.1** | `v1.1` | Page-level FTS index (DB v7) with relevance ranking and grouped results, search filters (folders, OCR-only, sort, indexed date) with always-visible reset, incremental rescan, viewer zoom pill with live percentage, print and save-a-copy, notification permission flow, and release signing under the new `io.github.royalgillz.lumen` application ID. |
 | **1.0** | `v1.0` | First complete build — offline FTS4 full-text search, MuPDF PDF viewer with occurrence-level in-document search and keyword highlighting, OCR highlight boxes for scanned pages, Drive-style fast-scroll thumb, device-aware viewer memory bounds, and the privacy-first Library/Settings design. |
 
 ### Changelog
+
+**1.3**
+- Viewer: pages no longer flicker or go blank while zoomed; colours match the original; zoom and place survive turning the phone; titles, bookmarks and brightness follow at once
+- Indexing: saved step by step, so a long scan continues after an interruption and one broken file cannot stop the rest; ordinary PDFs first, long scans last; real totals from the start
+- PDFs from other apps: searchable and openable for 7 days in "Other apps", and saved for good with one tap to Download/Lumen-pdfs
+- Search: every script (Hindi, Arabic, Chinese, Thai and more; text recognition in scans stays Latin only), results that follow the library, "First 200 results", real file names for name matches, Back clears the search first; common words answer faster
+- "Pages with some of your words" below the results, or when no page has them all, with the missing words named
+- Links inside a PDF: web addresses without "http://" open too, thin links are easier to hit, a link lands at its exact place, and a button leads back to where you tapped it
+- Web and mail addresses that are only printed on a page can be tapped; Lumen shows the address before it opens
+- Searching for a full file name such as "invoice.pdf" finds the file
+- Pause and stop reading, from the notification or the lantern's sheet
+- Share a PDF to Lumen from other apps
+- "Indexing 5 of 40" in Library, Search and the lantern's sheet
+- The title shown for a PDF can be searched, also when it comes from the file's own title field
+- A folder filter includes the folders inside it
+- Looking at a page no longer replaces the saved reading place
+- Library: sharper first pages, tidier controls, grid or list remembered, layouts for landscape and foldables, unread pages named in the details
+- The lantern on Search glows while PDFs are being read; tap it for the status
+- Network folders and SD cards: an unfinished listing never deletes indexed text
+- Android 8 and 9: "Add Folder" opens your phone's storage instead of an empty page
+- PDF passwords are hidden while you type, with a button to show them
+- The search bar inside a PDF is ready for typing at once and never says "No matches" before it has looked
+- Messages are green instead of purple, and the Copy bar is dark in the dark theme; PDF pages keep their own colours, also under Android 16's expanded dark theme when Lumen is dark
+- More than 200 fixes across search, library, viewer and launcher; better with TalkBack and large text
 
 **1.2**
 - Search: exact phrases with double quotes ("invoice 4471" means those words together), bookmark notes included in results with a note badge, consistent counts and highlights for phrase matches
