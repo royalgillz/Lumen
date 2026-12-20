@@ -49,6 +49,8 @@ class SafRepository @Inject constructor(
         private val KEY_NAV_LAYOUT = stringPreferencesKey("nav_layout")
         private val KEY_READING_PAUSED = stringSetPreferencesKey("reading_paused")
         private val KEY_LAST_AUTO_RESCAN_AT = longPreferencesKey("last_auto_rescan_at")
+        private val KEY_LAST_LISTED_AT = longPreferencesKey("last_listed_at")
+        private val KEY_SEEN_PROBLEMS = stringSetPreferencesKey("seen_problems")
         // A later change of the stored search text needs a new key, which starts the pass again.
         private val KEY_SEARCH_TEXT_V2 = longPreferencesKey("search_text_v2_upgraded_to")
 
@@ -430,6 +432,24 @@ class SafRepository @Inject constructor(
 
     suspend fun setLastAutoRescanAt(ts: Long) {
         dataStore.edit { it[KEY_LAST_AUTO_RESCAN_AT] = ts }
+    }
+
+    // ── Status sheet ──────────────────────────────────────────────────────────
+
+    /** When a folder was last listed completely; 0 before the first time. */
+    // @spec SEARCH-STAT-011
+    val lastListedAt: Flow<Long> = dataStore.data.map { it[KEY_LAST_LISTED_AT] ?: 0L }.distinctUntilChanged()
+
+    suspend fun setLastListedAt(ts: Long) {
+        dataStore.edit { it[KEY_LAST_LISTED_AT] = ts }
+    }
+
+    /** The problems the user has seen in the status sheet, as numbers: a URI holds the name. */
+    // @spec SEARCH-STAT-008
+    val seenProblems: Flow<Set<String>> = dataStore.data.map { it[KEY_SEEN_PROBLEMS].orEmpty() }.distinctUntilChanged()
+
+    suspend fun setSeenProblems(problems: Set<String>) {
+        dataStore.edit { it[KEY_SEEN_PROBLEMS] = problems }
     }
 
     /** The last page whose stored search text is known to be in the current form;

@@ -89,9 +89,10 @@ class ExternalDocuments @Inject constructor(
         }
     }
 
-    /** Reads the PDFs whose reading was stopped: no folder pass covers them. */
+    /** Reads the PDFs whose reading was stopped: no folder pass covers them. [policy] REPLACE
+     *  also restarts one that waits for its next try. */
     // @spec LIB-IDX-026, LIB-IDX-027
-    suspend fun readUnfinished() = externalOpenDao.lastingOpens()
+    suspend fun readUnfinished(policy: ExistingWorkPolicy = ExistingWorkPolicy.KEEP) = externalOpenDao.lastingOpens()
         .filter { open ->
             val row = documentDao.getByUri(open.docUri)
             !open.accessLost && (row == null || row.ephemeralExpiresAt != null &&
@@ -102,7 +103,7 @@ class ExternalDocuments @Inject constructor(
         .forEach {
             workManager.enqueueUniqueWork(
                 "index_external_${it.docUri}",
-                ExistingWorkPolicy.KEEP,
+                policy,
                 IndexWorker.buildExternalRequest(Uri.parse(it.docUri), it.displayName, openedAt = it.lastOpenedAt),
             )
         }

@@ -26,22 +26,31 @@ import com.lumen.app.domain.usecase.IndexLibraryUseCase
 import com.lumen.app.domain.usecase.RenameDocumentFileUseCase
 import com.lumen.app.ui.common.folderDisplayName
 import com.lumen.app.worker.IndexWorker
+import com.lumen.app.ui.search.LanternLook
+import com.lumen.app.ui.search.lanternLook
+import com.lumen.app.worker.finishedReadings
+import com.lumen.app.worker.isReading
 import com.lumen.app.worker.readingProgress
+import com.lumen.app.worker.waitingBecause
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
@@ -107,9 +116,6 @@ class LibraryViewModel @Inject constructor(
         .map { infos -> infos.any { it.isReading() && IndexWorker.EXTERNAL_TAG !in it.tags } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
-    private fun WorkInfo.isReading() =
-        state == WorkInfo.State.RUNNING || state == WorkInfo.State.ENQUEUED && runAttemptCount == 0
-
     // Kept while the tab exists, so that the count does not fall back on return.
     // shortcut: a screen first opened after a folder was done starts without it, share one flow if they must agree
     // @spec SEARCH-STAT-005
@@ -134,6 +140,61 @@ class LibraryViewModel @Inject constructor(
 
     val lostPermissionFolders: StateFlow<Set<Uri>> = libraryRepository.lostPermissionFolders
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+
+    /** Library folders that lost access or whose last pass could not list them. */
+    // @spec SEARCH-STAT-009
+    val unreadableFolders: StateFlow<Set<Uri>> = combine(
+        libraryRepository.folders,
+        libraryRepository.lostPermissionFolders,
+        workManager.getWorkInfosByTagFlow(IndexWorker.TAG).map { infos ->
+            infos.filter { it.state == WorkInfo.State.FAILED }.flatMap { it.tags }.toSet()
+        }.distinctUntilChanged(),
+    ) { folders, lost, failed ->
+        folders.filter { it in lost || IndexWorker.FOLDER_TAG + it in failed }.toSet()
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+
+    // @spec SEARCH-STAT-009
+    val waitingBecause: StateFlow<Int?> = workManager.getWorkInfosByTagFlow(IndexWorker.TAG)
+        .map { it.waitingBecause() }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    // @spec SEARCH-STAT-011
+    val lastListedAt: StateFlow<Long> = safRepository.lastListedAt
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0L)
+
+    private val problems: Flow<Set<String>> = combine(documentDao.observeFailedUris(), unreadableFolders) { uris, folders ->
+        (uris + folders.map { it.toString() }).map { it.hashCode().toString() }.toSet()
+    }.distinctUntilChanged()
+
+    /** While the status sheet is open, what it shows counts as seen. */
+    // @spec SEARCH-STAT-008
+    suspend fun markProblemsSeen() = combine(problems, isReading, documents) { now, reading, docs ->
+        // A problem that is only being looked at again must not come back as a new one.
+        val settled = !reading && docs?.none {
+            it.status == DocumentEntity.STATUS_PENDING || it.status == DocumentEntity.STATUS_INDEXING
+        } == true
+        if (settled) now else safRepository.seenProblems.first() + now
+    }.distinctUntilChanged().collect { safRepository.setSeenProblems(it) }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val justFinished: Flow<Boolean> = workManager.getWorkInfosByTagFlow(IndexWorker.TAG)
+        .finishedReadings()
+        .transformLatest { count ->
+            if (count > 0) {
+                emit(true)
+                delay(4_000)
+            }
+            emit(false)
+        }
+
+    // @spec SEARCH-STAT-001
+    val lantern: StateFlow<LanternLook> = combine(
+        isReading,
+        readingPaused,
+        combine(problems, safRepository.seenProblems) { now, seen -> (now - seen).isNotEmpty() },
+        justFinished,
+        ::lanternLook,
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LanternLook.IDLE)
 
     fun recheckFolderAccess() = libraryRepository.recheckFolderAccess()
 
@@ -184,7 +245,7 @@ class LibraryViewModel @Inject constructor(
             }
             indexLibrary.resume()
             indexLibrary(ExistingWorkPolicy.REPLACE)
-            externalDocuments.readUnfinished()
+            externalDocuments.readUnfinished(ExistingWorkPolicy.REPLACE)
         }
     }
 

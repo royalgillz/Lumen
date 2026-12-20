@@ -16,8 +16,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LifecycleEventEffect
 import com.lumen.app.data.db.entity.DocumentEntity
 import com.lumen.app.ui.common.PickFolder
 import com.lumen.app.ui.common.lastPageFor
@@ -65,8 +63,6 @@ fun DocumentsScreen(
     val customTitles by libraryViewModel.customTitles.collectAsState()
     val lastPages by libraryViewModel.lastPages.collectAsState()
     val lostPermissionFolders by libraryViewModel.lostPermissionFolders.collectAsState()
-    // @spec LIB-CNT-007
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { libraryViewModel.recheckFolderAccess() }
     val gridColumns = libraryGridColumns(LocalConfiguration.current.screenWidthDp)
     var bookmarkedOnly by rememberSaveable { mutableStateOf(false) }
     var otherAppsChosen by rememberSaveable { mutableStateOf<Boolean?>(null) }

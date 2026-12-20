@@ -128,9 +128,13 @@ class IndexWorkerTest {
     @Test
     fun aFolderThatCouldNotBeListedCompletely_losesNothing() {
         run(IndexWorker.buildRequest(folder))
+        // @spec SEARCH-STAT-011
+        assertTrue(runBlocking { saf.lastListedAt.first() } > 0)
+        runBlocking { saf.setLastListedAt(5L) }
         FakeFolder.signedOut = true
         run(IndexWorker.buildRequest(folder))
         assertEquals(setOf(a, b, c), uris())
+        assertEquals("not a complete look", 5L, runBlocking { saf.lastListedAt.first() })
 
         FakeFolder.signedOut = false
         FakeFolder.emptied = true

@@ -185,6 +185,7 @@ fun LibraryScreen(
         IndexStatusSheet(
             viewModel = viewModel,
             onAddFolder = { folderPickerLauncher.launch(null) },
+            onOpenDocument = { doc -> onOpenDocument(doc.uri, doc.filename, savedPageOf(doc, lastPages)) },
             onDismiss = { showStatus = false },
         )
     }
@@ -505,70 +506,79 @@ internal fun IndexHealthCard(
                     }
                 }
 
-                // @spec LIB-HLTH-004
-                // With large text the button beside a file name would leave it no room.
-                val largeText = LocalDensity.current.fontScale >= 1.3f
-                val problems = encrypted + errored
-                // They are all built at once: hundreds would stop the app for a moment.
-                var shownProblems by rememberSaveable { mutableIntStateOf(20) }
-                problems.take(shownProblems).forEach { doc ->
-                    val locked = doc.status == DocumentEntity.STATUS_ENCRYPTED
-                    val action = @Composable {
-                        TextButton(
-                            onClick = { if (locked) onOpenDocument(doc) else onRetryDocument(doc) },
-                            modifier = Modifier.semantics {
-                                contentDescription = if (locked) "Enter password for ${doc.filename}" else "Retry ${doc.filename}"
-                            },
-                        ) {
-                            Text(
-                                if (locked) "Enter password" else "Retry",
-                                color = MaterialTheme.colorScheme.secondary,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Spacer(Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Icon(
-                            imageVector = if (locked) Icons.Default.Lock else Icons.Default.Warning,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = doc.filename,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = if (locked) {
-                                    "Password-protected. You can open it, but not search inside it."
-                                } else {
-                                    "Indexing failed"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        if (!largeText) action()
-                    }
-                    if (largeText) action()
-                }
-                if (problems.size > shownProblems) {
-                    TextButton(onClick = { shownProblems += 50 }) {
-                        Text("Show more (${problems.size - shownProblems} left)", fontWeight = FontWeight.SemiBold)
-                    }
-                }
+                ProblemRows(encrypted + errored, onOpenDocument, onRetryDocument)
             }
+        }
+    }
+}
+
+/** One row with its action for each PDF that needs a password or failed. */
+// @spec LIB-HLTH-004, SEARCH-STAT-010
+@Composable
+internal fun ProblemRows(
+    problems: List<DocumentEntity>,
+    onOpenDocument: (DocumentEntity) -> Unit,
+    onRetryDocument: (DocumentEntity) -> Unit,
+) {
+    // With large text the button beside a file name would leave it no room.
+    val largeText = LocalDensity.current.fontScale >= 1.3f
+    // They are all built at once: hundreds would stop the app for a moment.
+    var shownProblems by rememberSaveable { mutableIntStateOf(20) }
+    problems.take(shownProblems).forEach { doc ->
+        val locked = doc.status == DocumentEntity.STATUS_ENCRYPTED
+        val action = @Composable {
+            TextButton(
+                onClick = { if (locked) onOpenDocument(doc) else onRetryDocument(doc) },
+                modifier = Modifier.semantics {
+                    contentDescription = if (locked) "Enter password for ${doc.filename}" else "Retry ${doc.filename}"
+                },
+            ) {
+                Text(
+                    if (locked) "Enter password" else "Retry",
+                    color = MaterialTheme.colorScheme.secondary,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = if (locked) Icons.Default.Lock else Icons.Default.Warning,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.size(18.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = doc.filename,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (locked) {
+                        "Password-protected. You can open it, but not search inside it."
+                    } else {
+                        "Indexing failed"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (!largeText) action()
+        }
+        if (largeText) action()
+    }
+    if (problems.size > shownProblems) {
+        TextButton(onClick = { shownProblems += 50 }) {
+            Text("Show more (${problems.size - shownProblems} left)", fontWeight = FontWeight.SemiBold)
         }
     }
 }

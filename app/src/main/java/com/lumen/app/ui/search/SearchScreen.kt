@@ -119,6 +119,8 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.Lifecycle
 import com.lumen.app.data.db.FtsQuerySanitizer
 import com.lumen.app.data.db.entity.DocumentEntity
 import com.lumen.app.data.fs.ExternalAccessPickerTargets
@@ -194,6 +196,12 @@ fun SearchScreen(
     val indexedCount by viewModel.indexedCount.collectAsState()
     val isIndexing by viewModel.isIndexing.collectAsState()
     val isPaused by libraryViewModel.readingPaused.collectAsState()
+    // The merged Documents screen hosts this one, so this covers both.
+    // @spec LIB-CNT-007, SEARCH-STAT-009
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { libraryViewModel.recheckFolderAccess() }
+    val lantern by libraryViewModel.lantern.collectAsState()
+    // Read where it is shown only: it changes with every PDF.
+    val progress = libraryViewModel.indexingProgress.collectAsState()
     val searchHistory by viewModel.searchHistory.collectAsState()
     val recentDocuments by viewModel.recentDocuments.collectAsState()
     val expiredKeepFile by viewModel.expiredKeepFile.collectAsState()
@@ -207,6 +215,7 @@ fun SearchScreen(
         IndexStatusSheet(
             viewModel = libraryViewModel,
             onAddFolder = onAddFolder,
+            onOpenDocument = { doc -> onResultClick(doc.uri, savedPageOf(doc, lastPages), doc.filename, "", 0) },
             onDismiss = { showStatus = false },
         )
     }
@@ -336,8 +345,8 @@ fun SearchScreen(
             query = query,
             indexedCount = indexedCount,
             activeFilterCount = activeFilterCount,
-            isIndexing = isIndexing,
-            isPaused = isPaused,
+            lantern = lantern,
+            progress = { progress.value },
             focusRequester = searchFieldFocusRequester,
             onQueryChange = { viewModel.query.value = it },
             onClearQuery = { viewModel.query.value = "" },
@@ -383,8 +392,7 @@ fun SearchScreen(
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                     trackColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.25f),
                 )
-                val progress by libraryViewModel.indexingProgress.collectAsState()
-                Text(indexingText(progress), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                Text(indexingText(progress.value), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
             }
         } else if (isPaused) {
             // A forgotten pause would silently keep new PDFs out of the search.
@@ -496,8 +504,8 @@ private fun SearchHeader(
     query: String,
     indexedCount: Int?,
     activeFilterCount: Int,
-    isIndexing: Boolean,
-    isPaused: Boolean,
+    lantern: LanternLook,
+    progress: () -> Pair<Int, Int>?,
     focusRequester: FocusRequester,
     onQueryChange: (String) -> Unit,
     onClearQuery: () -> Unit,
@@ -521,7 +529,7 @@ private fun SearchHeader(
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onBackground,
             )
-            StatusLogo(isIndexing = isIndexing, isPaused = isPaused, onClick = onLogoClick)
+            StatusLogo(lantern, progress, onClick = onLogoClick)
         }
 
         Row(

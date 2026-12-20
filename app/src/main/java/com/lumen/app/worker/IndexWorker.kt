@@ -35,9 +35,11 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.io.FileNotFoundException
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.runningFold
 
@@ -131,6 +133,8 @@ class IndexWorker @AssistedInject constructor(
         // even when a long pass is stopped.
         // @spec LIB-IDX-022
         if (scanned.complete) {
+            // @spec SEARCH-STAT-011
+            libraryRepository.setLastListedAt(listedAt)
             libraryRepository.removeVanishedDocuments(folderUri, pdfs.map { it.uri.toString() }.toSet(), nested, listedAt)
         }
 
@@ -485,6 +489,27 @@ internal fun Flow<List<WorkInfo>>.readingProgress(): Flow<Pair<Int, Int>?> =
     }.map { passes ->
         if (passes.isEmpty()) null else passes.values.sumOf { it.first } to passes.values.sumOf { it.second }
     }
+
+/** Counts up each time the reading ends by itself, not when it was stopped, failed or waits. */
+// @spec SEARCH-STAT-001
+internal fun Flow<List<WorkInfo>>.finishedReadings(): Flow<Int> =
+    runningFold(emptySet<UUID>() to 0) { (seen, count), infos ->
+        val reading = infos.filter { it.isReading() }.map { it.id }
+        if (reading.isNotEmpty()) return@runningFold seen + reading to count
+        val ended = infos.filter { it.id in seen }
+        val finished = ended.isNotEmpty() && ended.all { it.state == WorkInfo.State.SUCCEEDED }
+        emptySet<UUID>() to if (finished) count + 1 else count
+    }.map { it.second }.distinctUntilChanged()
+
+/** Work that runs or is about to start, not work that waits for its next try. */
+// @spec SEARCH-STAT-006
+internal fun WorkInfo.isReading() =
+    state == WorkInfo.State.RUNNING || state == WorkInfo.State.ENQUEUED && runAttemptCount == 0
+
+/** Why work waits for its next try, as Android tells it; null while none does. */
+// @spec SEARCH-STAT-009
+internal fun List<WorkInfo>.waitingBecause(): Int? = firstOrNull { it.state == WorkInfo.State.ENQUEUED && it.runAttemptCount > 0 }
+    ?.let { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) it.stopReason else WorkInfo.STOP_REASON_NOT_STOPPED }
 
 /** Whether a scanned file can be trusted as unchanged against its stored row.
  *  Providers that never populate COLUMN_LAST_MODIFIED report 0 — trusting

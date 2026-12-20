@@ -304,6 +304,11 @@ interface DocumentDao {
     // Library retry surface: a folder-scan retry pass must never adopt
     // ephemeral docs — their lifecycle belongs to the TTL indexer.
     // @spec LIB-EXT-003
+    // Without those that need a password: they are as they should be.
+    // @spec SEARCH-STAT-008
+    @Query("SELECT uri FROM documents WHERE status = 'error' AND ephemeralExpiresAt IS NULL")
+    fun observeFailedUris(): Flow<List<String>>
+
     @Query("SELECT * FROM documents WHERE (status = 'pending' OR status = 'error') AND ephemeralExpiresAt IS NULL")
     suspend fun getPendingOrError(): List<DocumentEntity>
 

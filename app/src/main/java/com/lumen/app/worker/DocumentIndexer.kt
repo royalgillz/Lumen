@@ -75,7 +75,11 @@ class DocumentIndexer internal constructor(
         val docId: Long
         if (unfinished != null) {
             docId = unfinished.id
-            documentDao.updateStatus(docId, DocumentEntity.STATUS_INDEXING)
+            // One that needs a password still does: it stays in the list of those.
+            // @spec SEARCH-STAT-010
+            if (unfinished.status != DocumentEntity.STATUS_ENCRYPTED) {
+                documentDao.updateStatus(docId, DocumentEntity.STATUS_INDEXING)
+            }
         } else {
             if (existing != null) ThumbnailCache.forget(uri)
             // REPLACE drops the old row's pages with it. The merge preserves identity

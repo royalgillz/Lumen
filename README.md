@@ -155,7 +155,7 @@ development happens on the `develop` branch.
 
 | Version | Tag | Highlights |
 |---|---|---|
-| **1.3** | `v1.3` | Steady viewer without flicker or blank pages at any zoom, indexing that continues where it stopped and can be paused, PDFs from other apps searchable for 7 days with one-tap save to Download/Lumen-pdfs, search in every script (scans: Latin letters only) that also shows pages with some of your words, links that open and lead back, sharper first pages, a lantern that shows when PDFs are being read, and landscape and foldable layouts. |
+| **1.3** | `v1.3` | Steady viewer without flicker or blank pages at any zoom, indexing that continues where it stopped and can be paused, PDFs from other apps searchable for 7 days with one-tap save to Download/Lumen-pdfs, search in every script (scans: Latin letters only) that also shows pages with some of your words, links that open and lead back, sharper first pages, a lantern that shows with five looks what Lumen is doing, and landscape and foldable layouts. |
 | **1.2** | `v1.2` | Exact-phrase search with quotes and searchable bookmark notes, multi-word text selection in the viewer, embedded PDF metadata titles and author (DB v14), reading progress on recents and library cards, rename-the-file-on-device, file location with open-folder shortcut in document details, a 2-tab merged layout option with a seamless switch, launcher shortcuts / search widget / "Search in Lumen" on selected text, folder quick-picks in onboarding, sharp rendering and working OCR for very tall single-page PDFs, and a large stability pass across rename, indexing, and viewer lifecycle. |
 | **1.1** | `v1.1` | Page-level FTS index (DB v7) with relevance ranking and grouped results, search filters (folders, OCR-only, sort, indexed date) with always-visible reset, incremental rescan, viewer zoom pill with live percentage, print and save-a-copy, notification permission flow, and release signing under the new `io.github.royalgillz.lumen` application ID. |
 | **1.0** | `v1.0` | First complete build — offline FTS4 full-text search, MuPDF PDF viewer with occurrence-level in-document search and keyword highlighting, OCR highlight boxes for scanned pages, Drive-style fast-scroll thumb, device-aware viewer memory bounds, and the privacy-first Library/Settings design. |
@@ -178,7 +178,8 @@ development happens on the `develop` branch.
 - A folder filter includes the folders inside it
 - Looking at a page no longer replaces the saved reading place
 - Library: sharper first pages, tidier controls, grid or list remembered, layouts for landscape and foldables, unread pages named in the details
-- The lantern on Search glows while PDFs are being read; tap it for the status
+- The lantern on Search has five looks: filling with light while PDFs are read, paused, finished, needs you (a PDF failed or a folder can't be read), and plain
+- A tap on the lantern says how many PDFs are ready, why reading waits, which PDFs failed or need a password with a button for each, and when Lumen last looked for new ones
 - Network folders and SD cards: an unfinished listing never deletes indexed text
 - Android 8 and 9: "Add Folder" opens your phone's storage instead of an empty page
 - PDF passwords are hidden while you type, with a button to show them

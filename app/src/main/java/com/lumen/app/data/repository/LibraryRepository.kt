@@ -34,6 +34,7 @@ class LibraryRepository @Inject constructor(
     suspend fun pauseReading(reindexes: Set<String>) = safRepository.pauseReading(reindexes)
     suspend fun resumeReading(): Set<String>? = safRepository.resumeReading()
     suspend fun setLastAutoRescanAt(ts: Long) = safRepository.setLastAutoRescanAt(ts)
+    suspend fun setLastListedAt(ts: Long) = safRepository.setLastListedAt(ts)
 
     private val accessChecks = MutableStateFlow(0)
 
