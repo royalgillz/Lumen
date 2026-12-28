@@ -1034,6 +1034,7 @@ fun PdfViewerScreen(
                         message = "This PDF is password-protected.",
                         onBack = onBack,
                         onRetry = { showPasswordPrompt = true },
+                        retryLabel = "Enter password",
                     )
                 } else {
                     // key(uri): a singleTop document swap must rebuild the view and
@@ -1947,7 +1948,7 @@ internal fun PasswordDialog(wrongPassword: Boolean, onSubmit: (String) -> Unit, 
     var visible by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Encrypted PDF") },
+        title = { Text("This PDF needs a password") },
         text = {
             Column {
                 TextField(

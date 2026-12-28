@@ -34,7 +34,7 @@ Verify this yourself in **Settings → Privacy details** inside the app.
 - Opens PDFs at the exact matched page with the search term highlighted
 - OCR support for scanned (image-based) PDFs via on-device ML Kit
 - Pages with some of your words, when no page has them all
-- PDFs you open from or share from other apps are searchable for 7 days; one tap saves them to Download/Lumen-pdfs
+- PDFs you open from or share from other apps are searchable for up to 7 days (a phone restart or an app update can end it sooner); saving keeps them in Download/Lumen-pdfs
 - In-viewer search with match navigation, and links that open and lead back
 - Pause and stop indexing, from the notification or from the lantern on the search screen
 - Reading progress — resumes where you left off per document
@@ -59,7 +59,7 @@ Verify this yourself in **Settings → Privacy details** inside the app.
 | PDF text extraction | PdfBox-Android (Apache-2.0) |
 | PDF rendering (viewer · OCR · thumbnails) | MuPDF fitz (AGPL) |
 | OCR | ML Kit Text Recognition v2 (bundled, offline) |
-| OCR fallback | Tesseract4Android |
+| OCR fallback | Tesseract4Android (inactive: no language data is bundled) |
 | File access | Storage Access Framework (SAF) — no dangerous permissions |
 | Background indexing | WorkManager |
 | PDF viewer | MuPDF fitz + custom single-canvas Android View |
@@ -69,7 +69,7 @@ Verify this yourself in **Settings → Privacy details** inside the app.
 
 ## Building
 
-Requires Android Studio Ladybug (2024.2) or newer.
+Requires an Android Studio version that supports Android Gradle plugin 9.2.
 
 ```bash
 # Debug build
@@ -100,7 +100,7 @@ app/src/main/java/com/lumen/app/
 │   ├── fs/           — SafRepository (SAF folder management), PdfScanner
 │   └── repository/   — LibraryRepository, SearchRepository
 ├── domain/
-│   ├── model/        — Document, SearchResult, SearchFilters
+│   ├── model/        — SearchResult, SearchFilters, LibraryCounts
 │   └── usecase/      — IndexLibraryUseCase, SearchUseCase, AddFolderUseCase
 ├── worker/           — IndexWorker (WorkManager foreground service)
 └── ui/
@@ -155,7 +155,7 @@ development happens on the `develop` branch.
 
 | Version | Tag | Highlights |
 |---|---|---|
-| **1.3** | `v1.3` | Steady viewer without flicker or blank pages at any zoom, indexing that continues where it stopped and can be paused, PDFs from other apps searchable for 7 days with one-tap save to Download/Lumen-pdfs, search in every script (scans: Latin letters only) that also shows pages with some of your words, links that open and lead back, sharper first pages, a lantern that shows with five looks what Lumen is doing, and landscape and foldable layouts. |
+| **1.3** | `v1.3` | Steady viewer without flicker or blank pages at any zoom, indexing that continues where it stopped and can be paused, PDFs from other apps searchable for up to 7 days with a save to Download/Lumen-pdfs, search in every script (scans: Latin letters only) that also shows pages with some of your words, links that open and lead back, sharper first pages, a lantern that shows with five looks what Lumen is doing, and landscape and foldable layouts. |
 | **1.2** | `v1.2` | Exact-phrase search with quotes and searchable bookmark notes, multi-word text selection in the viewer, embedded PDF metadata titles and author (DB v14), reading progress on recents and library cards, rename-the-file-on-device, file location with open-folder shortcut in document details, a 2-tab merged layout option with a seamless switch, launcher shortcuts / search widget / "Search in Lumen" on selected text, folder quick-picks in onboarding, sharp rendering and working OCR for very tall single-page PDFs, and a large stability pass across rename, indexing, and viewer lifecycle. |
 | **1.1** | `v1.1` | Page-level FTS index (DB v7) with relevance ranking and grouped results, search filters (folders, OCR-only, sort, indexed date) with always-visible reset, incremental rescan, viewer zoom pill with live percentage, print and save-a-copy, notification permission flow, and release signing under the new `io.github.royalgillz.lumen` application ID. |
 | **1.0** | `v1.0` | First complete build — offline FTS4 full-text search, MuPDF PDF viewer with occurrence-level in-document search and keyword highlighting, OCR highlight boxes for scanned pages, Drive-style fast-scroll thumb, device-aware viewer memory bounds, and the privacy-first Library/Settings design. |
@@ -165,7 +165,7 @@ development happens on the `develop` branch.
 **1.3**
 - Viewer: pages no longer flicker or go blank while zoomed; colours match the original; zoom and place survive turning the phone; titles, bookmarks and brightness follow at once
 - Indexing: saved step by step, so a long scan continues after an interruption and one broken file cannot stop the rest; ordinary PDFs first, long scans last; real totals from the start
-- PDFs from other apps: searchable and openable for 7 days in "Other apps", and saved for good with one tap to Download/Lumen-pdfs
+- PDFs from other apps: searchable and openable for up to 7 days in "Other apps" (a phone restart or an app update can end it sooner), and saved for good to Download/Lumen-pdfs, with one tap once you have allowed the folder
 - Search: every script (Hindi, Arabic, Chinese, Thai and more; text recognition in scans stays Latin only), results that follow the library, "First 200 results", real file names for name matches, Back clears the search first; common words answer faster
 - "Pages with some of your words" below the results, or when no page has them all, with the missing words named
 - Links inside a PDF: web addresses without "http://" open too, thin links are easier to hit, a link lands at its exact place, and a button leads back to where you tapped it
@@ -182,6 +182,7 @@ development happens on the `develop` branch.
 - A tap on the lantern says how many PDFs are ready, why reading waits, which PDFs failed or need a password with a button for each, and when Lumen last looked for new ones
 - Network folders and SD cards: an unfinished listing never deletes indexed text
 - Android 8 and 9: "Add Folder" opens your phone's storage instead of an empty page
+- PDFs that need a password are counted as "locked", no longer as "failed"
 - PDF passwords are hidden while you type, with a button to show them
 - The search bar inside a PDF is ready for typing at once and never says "No matches" before it has looked
 - Messages are green instead of purple, and the Copy bar is dark in the dark theme; PDF pages keep their own colours, also under Android 16's expanded dark theme when Lumen is dark

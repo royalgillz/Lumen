@@ -55,6 +55,9 @@ class IndexHealthCardTest {
     @Test
     fun everyButtonOfTheCard_isOneOfItsOwn_andSaysWhatItIsFor() {
         showCard(fontScale = 1f)
+        // One that only needs a password is not counted as failed.
+        // @spec LIB-CNT-001
+        rule.onNodeWithText("3 documents · 1 indexed · 1 locked · 1 failed").assertIsDisplayed()
         rule.onNodeWithContentDescription("Expand index details").performClick()
         for (name in listOf("Re-index Documents", "Retry bad.pdf", "Enter password for locked.pdf")) {
             rule.onNodeWithContentDescription(name).assertHasClickAction().performClick()

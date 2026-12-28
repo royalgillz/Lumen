@@ -4,7 +4,7 @@ import com.lumen.app.ui.common.quantity
 
 /**
  * The canonical count model: one status-bucketed query over `documents` feeds
- * every displayed count. Invariant: total = indexed + failed + pending.
+ * every displayed count. Invariant: total = indexed + locked + failed + pending.
  * Displayed together, buckets read as one sentence so the relationship is
  * explicit — never as disconnected tiles the user must reconcile.
  */
@@ -12,21 +12,24 @@ import com.lumen.app.ui.common.quantity
 data class LibraryCounts(
     val total: Int,
     val indexed: Int,
+    /** Needs a password. Nothing is wrong with it, so it is not [failed]. */
+    val locked: Int,
     val failed: Int,
     val pending: Int,
 ) {
     /**
-     * "313 documents · 312 indexed · 1 failed" — zero buckets omitted;
-     * "313 documents · all indexed" when nothing failed or is pending;
+     * "313 documents · 311 indexed · 1 locked · 1 failed" — zero buckets omitted;
+     * "313 documents · all indexed" when all of them are;
      * null when the library is empty (the empty state replaces the sentence).
      */
     fun summarySentence(): String? {
         if (total == 0) return null
         val parts = mutableListOf(quantity(total, "document"))
-        if (failed == 0 && pending == 0) {
+        if (locked == 0 && failed == 0 && pending == 0) {
             parts.add("all indexed")
         } else {
             parts.add("$indexed indexed")
+            if (locked > 0) parts.add("$locked locked")
             if (failed > 0) parts.add("$failed failed")
             if (pending > 0) parts.add("$pending pending")
         }
@@ -35,9 +38,9 @@ data class LibraryCounts(
 }
 
 /**
- * The index-health card's warning line: names the cause when every failed
- * document shares one ("1 file needs a password"), goes generic when causes
- * mix ("3 files need attention"), and is absent when nothing failed.
+ * The index-health card's line about PDFs that are locked or failed: names the
+ * cause when they all share one ("1 file needs a password"), goes generic when causes
+ * mix ("3 files need attention"), and is absent when there are none.
  */
 // @spec LIB-HLTH-002
 fun indexWarningLine(encryptedCount: Int, errorCount: Int): String? = when {

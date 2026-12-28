@@ -398,9 +398,8 @@ internal fun IndexHealthCard(
     val counts = LibraryCounts(
         total = documents.size,
         indexed = documents.count { it.status == DocumentEntity.STATUS_INDEXED },
-        failed = documents.count {
-            it.status == DocumentEntity.STATUS_ENCRYPTED || it.status == DocumentEntity.STATUS_ERROR
-        },
+        locked = documents.count { it.status == DocumentEntity.STATUS_ENCRYPTED },
+        failed = documents.count { it.status == DocumentEntity.STATUS_ERROR },
         pending = documents.count {
             it.status == DocumentEntity.STATUS_PENDING || it.status == DocumentEntity.STATUS_INDEXING
         },
@@ -438,19 +437,21 @@ internal fun IndexHealthCard(
                     )
                     // @spec LIB-HLTH-002
                     indexWarningLine(encrypted.size, errored.size)?.let { warning ->
+                        // Nothing is wrong with a PDF that needs a password.
+                        val color = if (errored.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.secondary
                         Spacer(Modifier.height(2.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                Icons.Default.Warning,
+                                if (errored.isEmpty()) Icons.Default.Lock else Icons.Default.Warning,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.secondary,
+                                tint = color,
                                 modifier = Modifier.size(14.dp),
                             )
                             Spacer(Modifier.width(4.dp))
                             Text(
                                 text = warning,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.secondary,
+                                color = color,
                             )
                         }
                     }
@@ -535,7 +536,7 @@ internal fun ProblemRows(
             ) {
                 Text(
                     if (locked) "Enter password" else "Retry",
-                    color = MaterialTheme.colorScheme.secondary,
+                    color = if (locked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary,
                     fontWeight = FontWeight.SemiBold,
                 )
             }
@@ -551,7 +552,7 @@ internal fun ProblemRows(
             Icon(
                 imageVector = if (locked) Icons.Default.Lock else Icons.Default.Warning,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.secondary,
+                tint = if (locked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.secondary,
                 modifier = Modifier.size(18.dp),
             )
             Column(modifier = Modifier.weight(1f)) {
@@ -615,12 +616,12 @@ private fun DocumentRow(
         Column(modifier = Modifier.padding(12.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Icon(
-                    Icons.Default.PictureAsPdf,
+                    if (doc.status == DocumentEntity.STATUS_ENCRYPTED) Icons.Default.Lock else Icons.Default.PictureAsPdf,
                     contentDescription = null,
                     tint = when (doc.status) {
                         DocumentEntity.STATUS_INDEXED -> MaterialTheme.colorScheme.primary
                         DocumentEntity.STATUS_ERROR -> MaterialTheme.colorScheme.error
-                        DocumentEntity.STATUS_ENCRYPTED -> MaterialTheme.colorScheme.secondary
+                        DocumentEntity.STATUS_ENCRYPTED -> MaterialTheme.colorScheme.onSurfaceVariant
                         else -> MaterialTheme.colorScheme.outline
                     },
                     modifier = Modifier.size(22.dp),
@@ -728,7 +729,7 @@ private fun DocumentGridCard(
                 if (doc.status != DocumentEntity.STATUS_INDEXED) {
                     val (icon, label, color) = when (doc.status) {
                         DocumentEntity.STATUS_ENCRYPTED ->
-                            Triple(Icons.Default.Lock, "Needs a password", MaterialTheme.colorScheme.secondary)
+                            Triple(Icons.Default.Lock, "Needs a password", MaterialTheme.colorScheme.onSurfaceVariant)
                         DocumentEntity.STATUS_ERROR ->
                             Triple(Icons.Default.Warning, "Indexing failed", MaterialTheme.colorScheme.error)
                         else ->
@@ -822,7 +823,7 @@ private fun statusLabel(doc: DocumentEntity): String {
     val base = when (doc.status) {
         DocumentEntity.STATUS_INDEXED -> quantity(doc.pageCount, "page")
         DocumentEntity.STATUS_INDEXING -> "Indexing…"
-        DocumentEntity.STATUS_ENCRYPTED -> "Encrypted, cannot index"
+        DocumentEntity.STATUS_ENCRYPTED -> "Needs a password"
         DocumentEntity.STATUS_ERROR -> "Indexing failed"
         else -> "Pending"
     }
@@ -885,7 +886,7 @@ private fun DocumentDetailSheet(
             text = when (doc.status) {
                 DocumentEntity.STATUS_INDEXED -> "Indexed"
                 DocumentEntity.STATUS_INDEXING -> "Indexing…"
-                DocumentEntity.STATUS_ENCRYPTED -> "Encrypted"
+                DocumentEntity.STATUS_ENCRYPTED -> "Needs a password"
                 DocumentEntity.STATUS_ERROR -> "Error"
                 else -> "Pending"
             },

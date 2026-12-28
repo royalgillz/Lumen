@@ -38,7 +38,7 @@ No internet. No accounts. No tracking. Lumen has NO internet permission at all �
 • Full-text PDF search — search the contents of your PDFs, not just file names
 • Find text in scanned PDFs — built-in offline OCR reads scanned and image-only documents so you can search them too (English and other languages with Latin letters)
 • Jump to the exact page — every result links to the page and highlights the match inside the built-in PDF viewer
-• PDFs from other apps too — open or share a PDF to Lumen and it stays searchable for 7 days; one tap keeps it for good
+• PDFs from other apps too — open or share a PDF to Lumen and it stays searchable for up to 7 days; save it to keep it for good
 • Always know what is happening — the lantern shows when PDFs are being read, and you can pause at any time
 • 100% offline — works on a plane, in a basement, anywhere, with zero signal
 • Truly private — no internet permission, no analytics, no ads, no data collection of any kind
@@ -72,7 +72,7 @@ Lumen is open source. Source code: github.com/royalgillz/Lumen
 ```
 • No more flickering or blank pages while zoomed
 • Reading many or long PDFs continues where it stopped, and you can pause it
-• PDFs from WhatsApp, Gmail and other apps stay searchable for 7 days. Tap Save to keep them
+• PDFs from WhatsApp, Gmail and other apps stay searchable for up to 7 days. Tap Save to keep them
 • Search in every script (scans: Latin letters only)
 • The lantern shows what Lumen is doing: reading, paused, finished or needs you
 • Links open and lead back; landscape and foldable layouts
