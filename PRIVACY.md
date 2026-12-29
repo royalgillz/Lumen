@@ -1,6 +1,6 @@
 # Privacy Policy — Lumen
 
-**Applies to: Lumen v1.0 and later · Last updated: December 2026**
+**Applies to: Lumen v1.3 and later · Last updated: December 2026**
 
 Lumen collects no data. Here is exactly what happens on your device:
 
@@ -28,7 +28,7 @@ No other permissions are requested or used.
 
 - **Search index (SQLite):** stored in the app's private storage. Contains extracted text lines from your PDFs. Deleted automatically when you uninstall the app.
 - **Folder paths:** the SAF URIs of folders you add to Lumen, stored in app preferences.
-- **PDFs from other apps:** when you open a PDF from another app, Lumen stores that PDF's text in the search index and keeps its permission to read that one file, so that you can search and open it again. Your library lists these PDFs under "Other apps". Text and permission are removed the first time Lumen runs after 7 days without opening the PDF, when Android ends the permission, or when you remove the PDF. Lumen copies such a file only when you tap "Save to Lumen-pdfs" or "Save a copy". "Save to Lumen-pdfs" puts the copy into the folder Download/Lumen-pdfs on your phone, where it becomes part of your library and stays until you delete it. "Save a copy" puts it where you choose. Lumen does not store the text of PDFs you open with a password. Where a PDF can be opened only once, Lumen remembers its name, address and time of opening, for the last 8 of them, until you delete the search index.
+- **PDFs from other apps:** when you open a PDF from another app or share it to Lumen, Lumen stores that PDF's text in the search index and keeps its permission to read that one file, so that you can search and open it again. Your library lists these PDFs under "Other apps". Text and permission are removed the first time Lumen runs after 7 days without opening the PDF, when Android ends the permission, or when you remove the PDF. Lumen copies such a file only when you tap "Save to Lumen-pdfs" or "Save a copy". "Save to Lumen-pdfs" puts the copy into the folder Download/Lumen-pdfs on your phone, where it becomes part of your library and stays until you delete it. "Save a copy" puts it where you choose. Lumen does not store the text of PDFs you open with a password. Where a PDF can be opened only once, Lumen remembers its name, address and time of opening, for the last 8 of them, until you delete the search index.
 - **Reading progress:** the last page you viewed per document, stored locally.
 - **What you add yourself:** your last 20 searches, your bookmarks and notes, and names you gave documents, stored locally.
 
@@ -38,7 +38,7 @@ Nothing. Ever.
 
 ## Third-party SDKs
 
-- **ML Kit Text Recognition (Google):** runs 100% on-device, from a copy inside the app. From version 1.3, Lumen also blocks the usage reports this library makes to Google Play services on your phone (which function ran and how long it took, never the contents of a document).
+- **ML Kit Text Recognition (Google):** runs 100% on-device, from a copy inside the app.
 - No analytics SDKs, no ad SDKs, no crash reporting SDKs.
 
 ## Deleting your data
